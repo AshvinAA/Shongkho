@@ -64,6 +64,11 @@ export function AuthProvider({ children }) {
     }
   }, [])
 
+  /** Merge a change that is already saved server-side (e.g. a preference). */
+  const updateUser = useCallback((patch) => {
+    setUser((prev) => (prev ? { ...prev, ...patch } : prev))
+  }, [])
+
   const value = useMemo(
     () => ({
       user,
@@ -72,8 +77,9 @@ export function AuthProvider({ children }) {
       login,
       logout,
       refreshUser,
+      updateUser,
     }),
-    [user, loading, login, logout, refreshUser],
+    [user, loading, login, logout, refreshUser, updateUser],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

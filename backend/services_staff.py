@@ -16,11 +16,10 @@ Design notes:
     works for the acting owner (employer_id) — an owner cannot manage
     another owner's staff.
 """
-from datetime import date, datetime, timedelta
-
 from fastapi import HTTPException
 from sqlalchemy import func
 
+import clock
 import models
 import models_staff
 import schemas
@@ -65,7 +64,8 @@ def issue_warning(db, *, employee_user_id: int, owner_id: int,
     db.add(warning)
     db.commit()
     db.refresh(warning)
-    return _warning_out(db, warning)
+    issuer = db.get(models.User, owner_id)
+    return _warning_out(warning, issuer.name if issuer else None)
 
 
 def list_warnings(db, employee_user_id: int,
@@ -76,7 +76,11 @@ def list_warnings(db, employee_user_id: int,
     rows = db.query(models_staff.StaffWarning).filter(
         models_staff.StaffWarning.employee_id == employee_user_id,
     ).order_by(models_staff.StaffWarning.created_at.desc()).all()
-    return [_warning_out(db, w) for w in rows]
+    issuers = {}
+    if rows:
+        issuers = dict(db.query(models.User.user_id, models.User.name).filter(
+            models.User.user_id.in_({w.issued_by for w in rows})).all())
+    return [_warning_out(w, issuers.get(w.issued_by)) for w in rows]
 
 
 def count_warnings(db, employee_user_id: int) -> int:
@@ -85,15 +89,14 @@ def count_warnings(db, employee_user_id: int) -> int:
     ).count()
 
 
-def _warning_out(db, warning: models_staff.StaffWarning) -> dict:
+def _warning_out(warning: models_staff.StaffWarning,
+                 issuer_name: str | None) -> dict:
     """Serialized warning with the issuing owner's display name."""
-    issuer = db.query(models.Owner).filter(
-        models.Owner.user_id == warning.issued_by).first()
     return {
         "id": warning.id,
         "employee_id": warning.employee_id,
         "issued_by": warning.issued_by,
-        "issued_by_name": issuer.name if issuer else None,
+        "issued_by_name": issuer_name,
         "reason": warning.reason,
         "created_at": warning.created_at,
     }
@@ -154,7 +157,7 @@ def my_commission_view(db, employee_user_id: int) -> dict:
         func.coalesce(func.sum(models.Sale.total_profit), 0.0),
     ).filter(models.Sale.employee_id == employee_user_id).one()
 
-    month_start = date.today().replace(day=1)
+    month_start = clock.today().replace(day=1)
     month_totals = db.query(
         func.coalesce(func.sum(models.Sale.total_revenue), 0.0),
         func.coalesce(func.sum(models.Sale.total_profit), 0.0),

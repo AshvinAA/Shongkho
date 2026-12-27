@@ -77,7 +77,10 @@ export default function AssistantPanel({ language = 'auto' } = {}) {
     getChatHistory(50)
       .then((data) => {
         if (!alive) return
-        setHistory((data.messages || []).map(({ role, message }) => ({ role, message })))
+        const past = (data.messages || []).map(({ role, message }) => ({ role, message }))
+        // Prepend: the owner may have sent something while this loaded.
+        setHistory((h) => [...past, ...h])
+        scrollToEnd()
         // Daily-cap indicator ships in the history envelope's meta (if the
         // backend exposes it); absent meta just hides the indicator.
         const m = data.meta || {}
@@ -89,7 +92,7 @@ export default function AssistantPanel({ language = 'auto' } = {}) {
     return () => {
       alive = false
     }
-  }, [])
+  }, [scrollToEnd])
 
   const send = async (text) => {
     const message = (text ?? input).trim()

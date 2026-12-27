@@ -63,6 +63,16 @@ def _seed_store(db, with_owner=True):
     db.commit()
 
 
+@pytest.fixture()
+def model_driven(monkeypatch):
+    """
+    Turn off the up-front fetch, so the MODEL has to pick the tool. That
+    path still serves every question the classifier cannot place, and its
+    corrective and rescue rules need their own coverage.
+    """
+    monkeypatch.setattr(assistant, "PREFETCH", False)
+
+
 class ScriptedChat:
     """Scriptable stand-in for llm.chat_decide."""
 
@@ -255,6 +265,7 @@ class TestAgentLoop:
         assert row.ui_blocks is None
 
     def test_valueerror_gives_one_counted_retry(self, db_session, configured,
+                                                model_driven,
                                                 monkeypatch):
         _seed_store(db_session)
         today = date.today().isoformat()
@@ -419,6 +430,7 @@ class TestAgentLoop:
         assert out["meta"]["shipped_grounded"] is True
 
     def test_example_copied_name_is_dropped_and_fetch_rescues(self, db_session,
+                                                              model_driven,
                                                               configured,
                                                               monkeypatch):
         """Live turn 34+36: the model copies an example NAME into the
@@ -481,6 +493,7 @@ class TestAgentLoop:
         assert out["meta"]["shipped_grounded"] is True
 
     def test_no_fetch_on_classified_question_is_rescued(self, db_session,
+                                                         model_driven,
                                                          configured,
                                                          monkeypatch):
         """Live turn 38: a classified data question shipped a final with
@@ -505,7 +518,9 @@ class TestAgentLoop:
                                                        monkeypatch):
         """Live turn 36: a one-person payload made the ranking template
         say "X leads … X trails". A scoped (but user-named) fetch is
-        legal, so the template must answer honestly instead."""
+        legal, so the template reports that person and claims nothing
+        about the others. (It used to say Karim was "the only member of
+        your staff with sales" although Rahim had sold more.)"""
         _seed_store(db_session)
         today = date.today().isoformat()
         script = ScriptedChat([
@@ -524,7 +539,8 @@ class TestAgentLoop:
         out = assistant.handle_message(
             db_session, 1, "Should I let Karim go?")
         msg = out["message"]
-        assert "is the only member of your staff with sales" in msg
+        assert "Karim brought in 200.0" in msg
+        assert "only member" not in msg
         assert "trails at" not in msg
         assert out["meta"]["fallback_reason"] == "synthesized"
         assert out["meta"]["shipped_grounded"] is True

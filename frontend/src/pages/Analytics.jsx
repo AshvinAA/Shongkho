@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useAuth } from '../context/AuthContext.jsx'
-import { getDashboard, getRunStatus, startRun } from '../api/analytics.js'
+import { getDashboard } from '../api/analytics.js'
+import useAnalyticsRun from '../hooks/useAnalyticsRun.js'
 import { SegmentedControl, Button } from '../components/ui/index.jsx'
 import { fmtMoney } from '../utils/format.js'
 import { chartColor } from '../components/analytics/chartPalette.js'
@@ -14,8 +15,6 @@ const PERIOD_OPTIONS = [
   { value: 'week', label: 'Week' },
   { value: 'month', label: 'Month' },
 ]
-
-const POLL_MS = 1500
 
 /**
  * Owner-only Analytics page.
@@ -40,30 +39,35 @@ export default function Analytics() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
 
-  // Run lifecycle state: null = idle, else { id, status, reason }
-  const [run, setRun] = useState(null)
-  const pollRef = useRef(null)
+  // Only the newest request may update the page: a slow "Month" answer
+  // must not overwrite the "Day" the owner has clicked since.
+  const requestRef = useRef(0)
 
-  const loadDashboard = useCallback(async (p = period, quiet = false) => {
+  const loadDashboard = useCallback(async (quiet = false) => {
+    const request = ++requestRef.current
     if (!quiet) setLoading(true)
     try {
-      const data = await getDashboard(p)
+      const data = await getDashboard(period)
+      if (request !== requestRef.current) return
       setSections(data.sections || {})
       setGeneratedAt(data.generated_at)
       setError(null)
     } catch (e) {
-      setError(e.message)
+      if (request === requestRef.current) setError(e.message)
     } finally {
-      setLoading(false)
+      if (request === requestRef.current) setLoading(false)
     }
   }, [period])
 
-  useEffect(() => {
-    if (isOwner) loadDashboard(period)
-  }, [isOwner, period, loadDashboard])
+  const { run, running, start, dismiss } = useAnalyticsRun({
+    onCompleted: () => loadDashboard(true),
+    onError: setError,
+    busyMessage: 'An analysis is already running. Give it a moment…',
+  })
 
-  // Cleanup the poller on unmount.
-  useEffect(() => () => clearInterval(pollRef.current), [])
+  useEffect(() => {
+    if (isOwner) loadDashboard()
+  }, [isOwner, period, loadDashboard])
 
   // Floating period bubble: watch the header controls with an
   // IntersectionObserver; once they scroll out of view (behind the sticky
@@ -85,60 +89,18 @@ export default function Analytics() {
     return () => observer.disconnect()
   }, [])
 
-  function pollRun(runId) {
-    clearInterval(pollRef.current)
-    pollRef.current = setInterval(async () => {
-      try {
-        const status = await getRunStatus(runId)
-        setRun({ id: runId, status: status.status, reason: status.failure_reason })
-        if (status.status === 'COMPLETED' || status.status === 'FAILED') {
-          clearInterval(pollRef.current)
-          if (status.status === 'COMPLETED') loadDashboard(period, true)
-        }
-      } catch (e) {
-        if (e.status === 404) {
-          clearInterval(pollRef.current)
-          setRun({ id: runId, status: 'FAILED', reason: 'Run not found' })
-        }
-        // Transient network errors: keep polling.
-      }
-    }, POLL_MS)
-  }
-
-  async function handleRun() {
+  function handleRun() {
     setError(null)
-    try {
-      const res = await startRun(period)
-      setRun({ id: res.run_id, status: res.status || 'QUEUED' })
-      if (res.status === 'COMPLETED') {
-        // Sync executor: the pipeline already finished — refresh now.
-        await loadDashboard(period, true)
-      } else {
-        // Celery executor: poll until the chord completes.
-        pollRun(res.run_id)
-      }
-    } catch (e) {
-      if (e.status === 409 && run?.id) {
-        // A run is already in flight — resume polling it.
-        pollRun(run.id)
-      } else if (e.status === 409) {
-        setError('An analysis is already running. Give it a moment…')
-      } else {
-        setError(e.message)
-      }
-    }
+    start(period)
   }
 
   if (!isOwner) {
     return <p className="muted">Analytics are available to store owners only.</p>
   }
 
-  const running = run && (run.status === 'QUEUED' || run.status === 'RUNNING')
-  const runLabel = !run
-    ? 'Run analysis'
-    : running
-      ? run.status === 'QUEUED' ? 'Queued…' : 'Running…'
-      : 'Run analysis'
+  const runLabel = running
+    ? run.status === 'QUEUED' ? 'Queued…' : 'Running…'
+    : 'Run analysis'
   const empty = !loading && !sections.sales && !sections.employees && !sections.products
 
   return (
@@ -159,12 +121,12 @@ export default function Analytics() {
         </div>
         <div className="analytics-actions" ref={controlsSentinelRef}>
           <SegmentedControl options={PERIOD_OPTIONS} value={period} onChange={setPeriod} ariaLabel="Analysis period" />
-          <Button onClick={handleRun} loading={!!running}>
+          <Button onClick={handleRun} loading={running}>
             {runLabel}
           </Button>
         </div>
         {run?.status === 'FAILED' && (
-          <button type="button" className="link-btn" onClick={() => setRun(null)}>
+          <button type="button" className="link-btn" onClick={dismiss}>
             Dismiss error
           </button>
         )}

@@ -81,7 +81,8 @@ def upload_my_photo(
 
     # Delete the previous picture (only files we manage).
     if user.photo and user.photo.startswith("/static/profile_pics/"):
-        old_path = user.photo.split("?")[0].lstrip("/")
+        old_path = os.path.join(
+            deps.BASE_DIR, user.photo.split("?")[0].lstrip("/"))
         if os.path.isfile(old_path):
             try:
                 os.remove(old_path)

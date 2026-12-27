@@ -205,6 +205,47 @@ describe('Analytics page — floating period bubble', () => {
   })
 })
 
+describe('Analytics page — slow answers', () => {
+  it('ignores a late answer for a period the owner has left', async () => {
+    const user = userEvent.setup()
+    mockDashboard({ sales: SALES_SNAPSHOT })
+    renderAnalytics()
+    await screen.findByText('Revenue this week')
+
+    let slowMonth
+    analyticsApi.getDashboard.mockImplementation((p) => (p === 'month'
+      ? new Promise((resolve) => { slowMonth = resolve })
+      : Promise.resolve({ sections: { sales: { ...SALES_SNAPSHOT, period: p } } })))
+    await user.click(screen.getByRole('tab', { name: 'Month' }))
+    await user.click(screen.getByRole('tab', { name: 'Day' }))
+    await screen.findByText('Revenue this day')
+
+    await act(async () => {
+      slowMonth({ sections: { sales: { ...SALES_SNAPSHOT, period: 'month' } } })
+    })
+    expect(screen.getByText('Revenue this day')).toBeInTheDocument()
+    expect(screen.queryByText('Revenue this month')).not.toBeInTheDocument()
+  })
+
+  it('a double click starts one run, and a run reloads the period on screen', async () => {
+    const user = userEvent.setup()
+    mockDashboard({ sales: SALES_SNAPSHOT })
+    let finish
+    analyticsApi.startRun.mockReturnValue(new Promise((resolve) => { finish = resolve }))
+    renderAnalytics()
+    await screen.findByText('Revenue this week')
+    await user.dblClick(screen.getByRole('button', { name: /Run analysis/ }))
+    expect(analyticsApi.startRun).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole('tab', { name: 'Month' }))
+    analyticsApi.getDashboard.mockClear()
+    await act(async () => { finish({ run_id: 'x', status: 'COMPLETED' }) })
+    expect(analyticsApi.getDashboard).toHaveBeenCalledTimes(1)
+    expect(analyticsApi.getDashboard).toHaveBeenLastCalledWith('month')
+    expect(screen.getByRole('button', { name: /Run analysis/ })).toBeEnabled()
+  })
+})
+
 describe('Analytics page — run lifecycle', () => {
   it('starts a run, polls until COMPLETED, then refetches', async () => {
     // Real timers: the 1.5s poll interval makes fake-timer juggling with

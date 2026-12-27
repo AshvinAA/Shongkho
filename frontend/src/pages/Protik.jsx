@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Zap } from 'lucide-react'
 import { useAuth } from '../context/AuthContext.jsx'
-import { getDashboard, getRunStatus, startRun } from '../api/analytics.js'
+import { getDashboard } from '../api/analytics.js'
+import useAnalyticsRun from '../hooks/useAnalyticsRun.js'
 import { updateMyPreferences } from '../api/auth.js'
 import { SegmentedControl, Button, Badge } from '../components/ui/index.jsx'
 import AssistantPanel from '../components/assistant/AssistantPanel.jsx'
@@ -29,8 +30,6 @@ const LANG_OPTIONS = [
   { value: 'en', label: 'EN' },
 ]
 
-const POLL_MS = 1500
-
 /**
  * Protik (প্রতীক) — the store's AI co-pilot, on his own tab.
  *
@@ -44,7 +43,7 @@ const POLL_MS = 1500
  * but renders only the insights section, so this page stays focused.
  */
 export default function Protik() {
-  const { user } = useAuth()
+  const { user, updateUser } = useAuth()
   const isOwner = user?.role === 'owner'
 
   const [period, setPeriod] = useState('week')
@@ -56,28 +55,36 @@ export default function Protik() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
 
-  const [run, setRun] = useState(null)
-  const pollRef = useRef(null)
+  // Only the newest request may update the page (see Analytics.jsx).
+  const requestRef = useRef(0)
 
-  const loadDashboard = useCallback(async (p = period, quiet = false, l = lang) => {
+  const loadDashboard = useCallback(async (quiet = false) => {
+    const request = ++requestRef.current
     if (!quiet) setLoading(true)
     try {
-      const data = await getDashboard(p, l)
+      const data = await getDashboard(period, lang)
+      if (request !== requestRef.current) return
       setInsights(data.sections?.insights || null)
       setGeneratedAt(data.generated_at)
       setError(null)
     } catch (e) {
-      setError(e.message)
+      if (request === requestRef.current) setError(e.message)
     } finally {
-      setLoading(false)
+      if (request === requestRef.current) setLoading(false)
     }
   }, [period, lang])
 
-  useEffect(() => {
-    if (isOwner) loadDashboard(period)
-  }, [isOwner, period, loadDashboard])
+  const { run, running, start } = useAnalyticsRun({
+    onCompleted: () => loadDashboard(true),
+    onError: setError,
+    busyMessage: lang === 'bn'
+      ? 'একটা বিশ্লেষণ ইতিমধ্যে চলছে — একটু অপেক্ষা করুন…'
+      : 'An analysis is already running. Give it a moment…',
+  })
 
-  useEffect(() => () => clearInterval(pollRef.current), [])
+  useEffect(() => {
+    if (isOwner) loadDashboard()
+  }, [isOwner, period, loadDashboard])
 
   // Flip the switch: refetch the commentary in the chosen language and
   // persist the choice (fire-and-forget — the UI never waits on it).
@@ -85,56 +92,22 @@ export default function Protik() {
     setLang(mode)
     Promise.resolve(
       updateMyPreferences({ assistantLanguage: mode }),
-    ).catch(() => {}) // persistence is best-effort; the session choice stands
+    )
+      // Keep the session's copy in step, or leaving and reopening this
+      // page would silently switch back to the old language.
+      .then(() => updateUser?.({ assistant_language: mode }))
+      .catch(() => {}) // persistence is best-effort; the session choice stands
   }
 
-  function pollRun(runId) {
-    clearInterval(pollRef.current)
-    pollRef.current = setInterval(async () => {
-      try {
-        const status = await getRunStatus(runId)
-        setRun({ id: runId, status: status.status, reason: status.failure_reason })
-        if (status.status === 'COMPLETED' || status.status === 'FAILED') {
-          clearInterval(pollRef.current)
-          if (status.status === 'COMPLETED') loadDashboard(period, true)
-        }
-      } catch (e) {
-        if (e.status === 404) {
-          clearInterval(pollRef.current)
-          setRun({ id: runId, status: 'FAILED', reason: 'Run not found' })
-        }
-      }
-    }, POLL_MS)
-  }
-
-  async function handleRun() {
+  function handleRun() {
     setError(null)
-    try {
-      const res = await startRun(period)
-      setRun({ id: res.run_id, status: res.status || 'QUEUED' })
-      if (res.status === 'COMPLETED') {
-        await loadDashboard(period, true)
-      } else {
-        pollRun(res.run_id)
-      }
-    } catch (e) {
-      if (e.status === 409 && run?.id) {
-        pollRun(run.id)
-      } else if (e.status === 409) {
-        setError(lang === 'bn'
-          ? 'একটা বিশ্লেষণ ইতিমধ্যে চলছে — একটু অপেক্ষা করুন…'
-          : 'An analysis is already running. Give it a moment…')
-      } else {
-        setError(e.message)
-      }
-    }
+    start(period)
   }
 
   if (!isOwner) {
     return <p className="muted">Protik is available to store owners only.</p>
   }
 
-  const running = run && (run.status === 'QUEUED' || run.status === 'RUNNING')
   const forceBn = lang === 'bn'
   const periodOptions = forceBn ? PERIOD_OPTIONS_BN : PERIOD_OPTIONS
 
@@ -161,7 +134,7 @@ export default function Protik() {
             value={period}
             onChange={(p) => setPeriod(p)}
           />
-          <Button onClick={handleRun} loading={!!running}>
+          <Button onClick={handleRun} loading={running}>
             {running ? (forceBn ? 'বিশ্লেষণ চলছে…' : 'Analysing…')
               : (
                 <>
@@ -174,6 +147,13 @@ export default function Protik() {
       </div>
 
       {error && <div className="alert alert-error" role="alert">{error}</div>}
+      {run?.status === 'FAILED' && (
+        <div className="alert alert-error" role="alert">
+          {forceBn
+            ? 'শেষ বিশ্লেষণটা ব্যর্থ হয়েছে — আবার চেষ্টা করুন।'
+            : `Last run failed${run.reason ? `: ${run.reason}` : ''}. You can retry.`}
+        </div>
+      )}
 
       <div className="protik-layout">
         {/* ---- Hero: the generative analysis ---- */}

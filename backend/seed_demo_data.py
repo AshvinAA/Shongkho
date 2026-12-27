@@ -41,6 +41,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import models  # noqa: E402
 from database import get_engine, get_session_factory, init_db, BASE_DIR  # noqa: E402
 from services import hash_password  # noqa: E402
+from analytics import assistant  # noqa: E402
 
 PASSWORD = "shongkho123"
 
@@ -271,6 +272,9 @@ def _ensure_portraits() -> dict:
                 dest = None
         urls[slug] = f"/static/avatars/{slug}.jpg" if dest else None
     return urls
+
+
+AVATAR_COLORS = ["#1d4ed8", "#0f766e", "#b45309", "#be185d", "#6d28d9"]
 
 
 def svg_avatar(name: str, idx: int) -> str:
@@ -620,25 +624,16 @@ def seed(force: bool = False, chat_only: bool = False) -> None:
     ).count()
     if force or already_assistant == 0:
         print("Seeding Protik assistant history…")
-        turns = [
-            ("user", "How did we do today?", None),
-            ("assistant",
-             "Today is tracking strong: ৳18,420 revenue across 46 transactions, up 31% vs the last four Fridays. "
-             "Cold Drink 250ml and Miniket Rice 5kg lead the basket mix, and the evening peak (6-9pm) contributed "
-             "44% of today's revenue.",
-             [{"tool": "get_revenue", "args": {"period": "day"}}]),
-            ("user", "Who is selling the most this week?", None),
-            ("assistant",
-             "Rahim Uddin leads the week with ৳31,200 revenue across 78 transactions, ahead of Nusrat Jahan "
-             "(৳26,850). Sumi Akter is well below her usual pace — her revenue is down roughly 60% against her "
-             "four-week average.",
-             [{"tool": "get_employee_ranking", "args": {"period": "week", "metric": "revenue"}}]),
-            ("user", "Is Ghee 500g selling at all?", None),
-            ("assistant",
-             "No sales of Ghee 500g in the last 14 days while 500 units sit on the shelf — your clearest "
-             "dead-stock item. Consider bundling it with Mustard Oil 1L or giving it a front-shelf spot this week.",
-             [{"tool": "get_dead_stock", "args": {"days": 14}}]),
-        ]
+        # Answered from the seeded data itself. These turns go back into
+        # Protik's prompt as conversation history, so made-up figures here
+        # would teach it to make up more.
+        turns = []
+        for question in ("How did we do today?",
+                         "Who is selling the most this week?",
+                         "Is Ghee 500g selling at all?"):
+            answer, tool_calls = assistant.answer_from_data(
+                db, edwin.user_id, question)
+            turns += [("user", question, None), ("assistant", answer, tool_calls)]
         now = datetime.utcnow()
         for i, (role, message, tool_calls) in enumerate(turns):
             db.add(models.AssistantMessage(

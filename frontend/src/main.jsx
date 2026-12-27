@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { Suspense, lazy } from 'react'
 import { createRoot } from 'react-dom/client'
 import { createBrowserRouter, RouterProvider } from 'react-router-dom'
 import { AuthProvider } from './context/AuthContext.jsx'
@@ -6,26 +6,49 @@ import App from './App.jsx'
 import ProtectedRoute from './components/ProtectedRoute.jsx'
 import { RoleGate } from './components/RoleGate.jsx'
 import ErrorBoundary from './components/ErrorBoundary.jsx'
-import Login from './pages/Login.jsx'
-import Register from './pages/Register.jsx'
-import Dashboard from './pages/Dashboard.jsx'
-import POS from './pages/POS.jsx'
-import Inventory from './pages/Inventory.jsx'
-import Sales from './pages/Sales.jsx'
-import Customers from './pages/Customers.jsx'
-import Staff from './pages/Staff.jsx'
-import Chat from './pages/Chat.jsx'
-import Profile from './pages/Profile.jsx'
-import Analytics from './pages/Analytics.jsx'
-import Protik from './pages/Protik.jsx'
+import PageLoading from './components/PageLoading.jsx'
+
+// Each page is its own chunk: opening the till must not download the
+// charting library that only the Analytics page uses.
+const Login = lazy(() => import('./pages/Login.jsx'))
+const Register = lazy(() => import('./pages/Register.jsx'))
+const Dashboard = lazy(() => import('./pages/Dashboard.jsx'))
+const POS = lazy(() => import('./pages/POS.jsx'))
+const Inventory = lazy(() => import('./pages/Inventory.jsx'))
+const Sales = lazy(() => import('./pages/Sales.jsx'))
+const Customers = lazy(() => import('./pages/Customers.jsx'))
+const Staff = lazy(() => import('./pages/Staff.jsx'))
+const Chat = lazy(() => import('./pages/Chat.jsx'))
+const Profile = lazy(() => import('./pages/Profile.jsx'))
+const Analytics = lazy(() => import('./pages/Analytics.jsx'))
+const Protik = lazy(() => import('./pages/Protik.jsx'))
+
 import './styles.css'
 import './styles.ui.css'
+
+// After a deploy, a tab left open asks for chunk files that no longer
+// exist. Reload once to pick up the new build (at most once a minute, so a
+// real outage shows the error page instead of looping).
+window.addEventListener('vite:preloadError', (event) => {
+  try {
+    const last = Number(sessionStorage.getItem('shongkho.chunkReload')) || 0
+    if (Date.now() - last < 60000) return
+    sessionStorage.setItem('shongkho.chunkReload', String(Date.now()))
+  } catch {
+    return
+  }
+  event.preventDefault()
+  window.location.reload()
+})
+
 const router = createBrowserRouter([
   {
     path: '/login',
     element: (
       <ErrorBoundary>
-        <Login />
+        <Suspense fallback={<PageLoading />}>
+          <Login />
+        </Suspense>
       </ErrorBoundary>
     ),
   },
@@ -33,7 +56,9 @@ const router = createBrowserRouter([
     path: '/register',
     element: (
       <ErrorBoundary>
-        <Register />
+        <Suspense fallback={<PageLoading />}>
+          <Register />
+        </Suspense>
       </ErrorBoundary>
     ),
   },

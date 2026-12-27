@@ -5,6 +5,15 @@ import * as chatApi from '../api/chat.js'
 import { fmtTime, fmtDate } from '../utils/format.js'
 
 const POLL_MS = 3000
+const RETRY_MS = 10000 // after a failed poll
+
+/** Add rows to the list: no duplicates, always in message order. */
+function mergeMessages(prev, rows) {
+  const known = new Set(prev.map((m) => m.message_id))
+  const fresh = rows.filter((m) => !known.has(m.message_id))
+  if (fresh.length === 0) return prev
+  return [...prev, ...fresh].sort((a, b) => a.message_id - b.message_id)
+}
 
 function dayKey(value) {
   return String(value).slice(0, 10)
@@ -38,52 +47,51 @@ export default function Chat() {
   const lastIdRef = useRef(0)
   const listRef = useRef(null)
   const stickToBottomRef = useRef(true)
-  const draftRef = useRef('') // mirror for the polling closure
-
-  useEffect(() => {
-    draftRef.current = draft
-  }, [draft])
 
   // ------------------------------------------------ load + poll
   useEffect(() => {
     let cancelled = false
+    let timer = null
+    let busy = false
 
-    async function fetchNew() {
-      const afterId = lastIdRef.current
-      const rows = await chatApi.listMessages(afterId ? { afterId } : {})
-      if (cancelled || !Array.isArray(rows) || rows.length === 0) return rows
-      lastIdRef.current = rows[rows.length - 1].message_id
-      setMessages((prev) => {
-        const known = new Set(prev.map((m) => m.message_id))
-        const fresh = rows.filter((m) => !known.has(m.message_id))
-        return fresh.length ? [...prev, ...fresh] : prev
-      })
-      return rows
-    }
-
-    async function run() {
+    // One request at a time: the next is scheduled when this one answers,
+    // so a slow server is never sent a growing pile of polls. A hidden tab
+    // does not poll at all and catches up the moment it is shown again.
+    async function tick() {
+      if (cancelled || busy || document.hidden) return
+      busy = true
+      let delay = POLL_MS
       try {
-        // First load: full history. Deletions are rare; a full refresh on
-        // remount keeps things simple, polling handles new messages.
-        await fetchNew()
-        setError(null)
+        const afterId = lastIdRef.current
+        const rows = await chatApi.listMessages(afterId ? { afterId } : {})
+        if (cancelled) return
+        if (Array.isArray(rows) && rows.length > 0) {
+          lastIdRef.current = rows[rows.length - 1].message_id
+          setMessages((prev) => mergeMessages(prev, rows))
+        }
       } catch (err) {
-        if (!cancelled) setError(err.message)
+        delay = RETRY_MS
+        if (!cancelled && err?.status !== 401) setError(err.message)
       } finally {
-        if (!cancelled) setLoading(false)
+        busy = false
+        if (!cancelled) {
+          setLoading(false)
+          timer = setTimeout(tick, delay)
+        }
       }
     }
 
-    run()
-    const timer = setInterval(() => {
-      fetchNew().catch((err) => {
-        if (!cancelled && err?.status !== 401) setError(err.message)
-      })
-    }, POLL_MS)
+    function onVisibility() {
+      clearTimeout(timer)
+      tick()
+    }
 
+    tick()
+    document.addEventListener('visibilitychange', onVisibility)
     return () => {
       cancelled = true
-      clearInterval(timer)
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
     }
   }, [])
 
@@ -110,10 +118,9 @@ export default function Chat() {
     setError(null)
     try {
       const msg = await chatApi.sendMessage(body, replyTo?.message_id ?? null)
-      setMessages((prev) =>
-        prev.some((m) => m.message_id === msg.message_id) ? prev : [...prev, msg],
-      )
-      lastIdRef.current = Math.max(lastIdRef.current, msg.message_id)
+      // lastIdRef stays put: it marks what the POLL has read. Moving it to
+      // our own id would skip a colleague's message sent just before ours.
+      setMessages((prev) => mergeMessages(prev, [msg]))
       setDraft('')
       setReplyTo(null)
       stickToBottomRef.current = true
@@ -126,14 +133,15 @@ export default function Chat() {
 
   // ------------------------------------------------ delete own
   async function handleDelete(messageId) {
-    const previous = messages
+    const original = messages.find((m) => m.message_id === messageId)
     setMessages((prev) =>
       prev.map((m) => (m.message_id === messageId ? { ...m, deleted: true, body: '' } : m)),
     )
     try {
       await chatApi.deleteMessage(messageId)
     } catch (err) {
-      setMessages(previous) // restore on failure
+      // Restore just this one; others may have arrived meanwhile.
+      setMessages((prev) => prev.map((m) => (m.message_id === messageId ? original : m)))
       setError(err.message)
     }
   }

@@ -23,6 +23,10 @@ from sqlalchemy.orm import sessionmaker
 # Make backend/ importable (tests live in backend/tests/).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# Tests compare with date.today(), so the store clock must follow the
+# machine running them instead of the Asia/Dhaka default.
+os.environ["STORE_TIMEZONE"] = "system"
+
 import database  # noqa: E402
 from main import app  # noqa: E402
 

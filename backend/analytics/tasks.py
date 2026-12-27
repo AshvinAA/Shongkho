@@ -15,33 +15,20 @@ Signature notes (Celery gotchas this module is written around):
     declares those first and carries the run identity afterwards.
 """
 from celery import chord
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 
+from analytics import pipeline
 from celery_app import celery_app
-from database import get_database_url  # resolves the URL lazily at call time
-
-# Session factory per worker process (engines are pooled per process).
-_engine = None
-_SessionLocal = None
-
-
-def _session_factory():
-    global _engine, _SessionLocal
-    if _SessionLocal is None:
-        _engine = create_engine(
-            get_database_url(),
-            pool_pre_ping=True,
-            pool_recycle=3600,
-        )
-        _SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False)
-    return _SessionLocal
+from database import get_session_factory
 
 
 def _run_with_session(fn, *args, **kwargs):
-    """Open a fresh session, run fn, always close (get_db semantics)."""
-    Session = _session_factory()
-    session = Session()
+    """
+    Open a fresh session, run fn, always close (get_db semantics).
+
+    Uses the app's own engine factory: a second hand-built engine here
+    lacked the TLS options TiDB Cloud requires.
+    """
+    session = get_session_factory()()
     try:
         return fn(session, *args, **kwargs)
     finally:

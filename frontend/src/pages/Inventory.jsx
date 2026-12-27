@@ -349,6 +349,8 @@ export default function Inventory() {
                     src={p.photo || undefined}
                     alt=""
                     className="inv-card-img"
+                    loading="lazy"
+                    decoding="async"
                     onError={(e) => { e.currentTarget.style.display = 'none' }}
                   />
                   {!p.photo && <span className="inv-card-fallback" aria-hidden="true">{p.product_name.slice(0, 1).toUpperCase()}</span>}

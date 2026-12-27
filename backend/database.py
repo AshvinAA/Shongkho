@@ -14,7 +14,7 @@ TESTING NOTE:
 import os
 
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 
 import models
@@ -134,15 +134,15 @@ def init_db():
     import models_staff  # noqa: F401  — registers its tables on Base
     models.Base.metadata.create_all(bind=engine)
     _ensure_columns(engine)
+    _ensure_indexes(engine)
     print("Database tables created successfully!")
 
 
 def _ensure_columns(engine):
     """
     Lightweight migration: adds columns introduced after the first release
-    (e.g. product pictures) to databases created earlier. Safe to run on
-    every boot — 'duplicate column' errors are treated as success, which
-    works identically on TiDB/MySQL and SQLite.
+    (e.g. product pictures) to databases created earlier. The live schema
+    is checked first, so a normal boot runs no DDL at all.
     """
     migrations = [
         # (table, column, DDL)
@@ -152,6 +152,13 @@ def _ensure_columns(engine):
          "ALTER TABLE owners ADD COLUMN assistant_language VARCHAR(5) "
          "DEFAULT 'auto'"),
     ]
+    inspector = inspect(engine)
+    migrations = [
+        m for m in migrations
+        if m[1] not in {c["name"] for c in inspector.get_columns(m[0])}
+    ]
+    if not migrations:
+        return
     with engine.connect() as conn:
         for table, column, ddl in migrations:
             try:
@@ -164,3 +171,33 @@ def _ensure_columns(engine):
                 if "duplicate" in msg or "already exists" in msg:
                     continue  # column already there — expected from 2nd run on
                 print(f"[migration] skipped {table}.{column}: {exc}")
+
+
+def _ensure_indexes(engine):
+    """
+    Create model indexes missing from databases created earlier.
+
+    create_all() only adds indexes together with a NEW table, so existing
+    stores were scanning the whole sales table on every read. Best-effort:
+    an index that cannot be built never blocks startup.
+    """
+    inspector = inspect(engine)
+    for table in models.Base.metadata.sorted_tables:
+        wanted = [ix for ix in table.indexes if ix.name]
+        if not wanted:
+            continue
+        # Compare by columns too: the same index may exist under another name.
+        have = inspector.get_indexes(table.name)
+        names = {ix["name"] for ix in have}
+        columns = {tuple(ix["column_names"]) for ix in have}
+        columns.add(tuple(
+            inspector.get_pk_constraint(table.name)["constrained_columns"]))
+        for index in wanted:
+            if index.name in names or tuple(
+                    c.name for c in index.columns) in columns:
+                continue
+            try:
+                index.create(bind=engine)
+                print(f"[migration] added index {index.name}")
+            except Exception as exc:  # noqa: BLE001 - best-effort
+                print(f"[migration] skipped index {index.name}: {exc}")

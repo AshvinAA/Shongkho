@@ -17,13 +17,15 @@ Model map (who stores what):
   analytics_snapshots     — frozen, versioned analytics results per run
 """
 import uuid
-from datetime import date, datetime
+from datetime import datetime
 
 from sqlalchemy import (
     Column, Integer, String, Float, ForeignKey, Date, Time, Text,
-    DateTime, JSON, UniqueConstraint,
+    DateTime, Index, JSON, UniqueConstraint,
 )
 from sqlalchemy.orm import declarative_base, relationship
+
+import clock
 
 Base = declarative_base()
 
@@ -42,7 +44,7 @@ class User(Base):
 
     user_id = Column(Integer, primary_key=True, index=True)
     name = Column(String(255), nullable=False)
-    phone_number = Column(String(50))
+    phone_number = Column(String(50), index=True)  # login lookup key
     address = Column(Text)
     password = Column(String(255), nullable=False)
     photo = Column(String(550))
@@ -91,7 +93,7 @@ class Employee(User):
     user_id = Column(Integer, ForeignKey('users.user_id'), primary_key=True)
     position = Column(String(100))
     salary = Column(Float)
-    date_appointed = Column(Date, default=date.today)
+    date_appointed = Column(Date, default=clock.today)
 
     employer_id = Column(Integer, ForeignKey('owners.user_id'))
 
@@ -140,7 +142,7 @@ class Product(Base):
     category = Column(String(100))
     supplier_name = Column(String(255))
     photo = Column(String(550))
-    date = Column(Date, default=date.today)
+    date = Column(Date, default=clock.today)
 
     sale_items = relationship("SaleItem", back_populates="product")
 
@@ -160,8 +162,8 @@ class Sale(Base):
     __tablename__ = 'sales'
 
     transaction_id = Column(Integer, primary_key=True, index=True)
-    date = Column(Date, default=date.today)
-    time = Column(Time, default=lambda: datetime.now().time())
+    date = Column(Date, default=clock.today)
+    time = Column(Time, default=clock.time_now)
     payment_method = Column(String(50), nullable=False)
     total_revenue = Column(Float, default=0.0)
     total_profit = Column(Float, default=0.0)
@@ -175,6 +177,14 @@ class Sale(Base):
     customer = relationship("Customer", back_populates="sales")
     items = relationship(
         "SaleItem", back_populates="sale", cascade="all, delete-orphan"
+    )
+
+    # Every dashboard, report and assistant question filters on these.
+    # Existing databases get them from database._ensure_indexes.
+    __table_args__ = (
+        Index('ix_sales_date_employee', 'date', 'employee_id'),
+        Index('ix_sales_employee_date', 'employee_id', 'date'),
+        Index('ix_sales_customer_id', 'customer_id'),
     )
 
 
@@ -221,8 +231,8 @@ class ChatMessage(Base):
     reply_to_id = Column(Integer, ForeignKey('chat_messages.message_id'), nullable=True)
     # Soft delete: row stays for thread integrity but renders as "deleted"
     deleted = Column(Integer, default=0, nullable=False)
-    date = Column(Date, default=date.today, nullable=False)
-    time = Column(Time, default=lambda: datetime.now().time(), nullable=False)
+    date = Column(Date, default=clock.today, nullable=False)
+    time = Column(Time, default=clock.time_now, nullable=False)
 
     sender = relationship("User", foreign_keys=[sender_id], viewonly=True)
     reply_to = relationship("ChatMessage", remote_side=[message_id], viewonly=True)
@@ -289,6 +299,8 @@ class AnalyticsSnapshot(Base):
     __table_args__ = (
         UniqueConstraint('run_id', 'section', 'period_type',
                          name='uq_snapshot_run_section_period'),
+        Index('ix_snapshots_owner_period_section',
+              'owner_id', 'period_type', 'section', 'id'),
     )
 
 

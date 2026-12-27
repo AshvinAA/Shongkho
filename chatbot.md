@@ -39,14 +39,15 @@ Two product decisions shape everything downstream:
    must trace to this turn's tool results** (see §5, the reality
    gate).
 
-## 2. The 3-tool closed registry (`backend/analytics/tools.py`)
+## 2. The 4-tool closed registry (`backend/analytics/tools.py`)
 
 The model can only call these; nothing else exists:
 
 | Tool | Returns | Typical question |
 |---|---|---|
-| `get_sales_metrics(start, end)` | `{totals:{revenue,profit,orders}, series, best}` | "How did we do today?" |
-| `get_employee_performance(start, end, employee_name?)` | `{employees:[{name,is_owner,orders,revenue,profit}]}` | "Who sells the most?" |
+| `get_stock_levels(product_name?)` | units on the shelf now, lowest first | "What is running low?" |
+| `get_sales_metrics(start, end)` | `{totals:{revenue,profit,orders,average_order_value}, series, best, previous_period, change_pct, still_in_progress}` | "How did we do today?" |
+| `get_employee_performance(start, end, employee_name?)` | `{employees:[{name,is_owner,orders,revenue,profit}], no_sales:[names]}` | "Who sells the most?" |
 | `get_top_products(start, end, metric, limit)` | `{metric, products:[{name,units,revenue,profit,margin_pct}]}` | "Most sold product?" |
 
 Contract highlights:
@@ -156,6 +157,14 @@ specificity) enforce the invariants that held across **all** live eval
 runs: **zero fabricated numbers ever shipped**, and no vague dodge on
 a pointed data question.
 
+### The attribution gate (`grounding.py`)
+
+A number can be real and still sit next to the wrong name. For every
+sentence that names a person or product, the numbers in it must come from
+THAT row, and "leads / best / trails" must match the actual ranking. A
+failed reply gets one corrective retry, then the template answer
+(`meta.attribution_retried`). Part A's commentary uses the same checks.
+
 ## 6. The rescue ladder
 
 The 3B model's failures are predictable, so the loop compensates
@@ -190,16 +199,14 @@ deterministically. In order, from cheapest to most drastic:
    fetched data is a misfire (the model was told to answer with the
    results). One corrective retry; a second refusal ships the fixed
    `REFUSAL_AFTER_DATA_FALLBACK` (the model's own refusal text was
-   observed echoing the corrective error verbatim — untrustworthy).3. **Auto-fetch rescue (`_auto_tool_for` + `_auto_fetch`).** When the
-   model does not call the tool for a data question — or refuses one — the loop fetches the obvious tool itself: employee keyword or a
-   literal employee name → `get_employee_performance` (scoped to that
-   name only when the user typed it); product domain →
-   `get_top_products(metric=revenue, limit=5)`; otherwise
-   `get_sales_metrics` — args always complete. Exactly one auto-fetch
-   per turn (`meta.auto_fetch`), cap-bounded. Fires on a no-data
-   narration double-fail AND immediately on any refusal of a
-   classified question (fetch-first — waiting for a second refusal
-   wastes a full 30–90s round).
+   observed echoing the corrective error verbatim — untrustworthy).
+3. **Up-front fetch (`_plan_fetches`).** For a question the classifier can
+   place, the loop runs the right tool BEFORE the first model call, for the
+   period the owner named (`questions.py` reads "last week", "গতকাল",
+   "goto mashe"…). The model normally answers in one round
+   (`meta.prefetched`). If a question was not prefetched and the model
+   answers without data or refuses, the same plan runs as a rescue
+   (`meta.auto_fetch`).
 
    Every model-supplied tool call passes through `_sanitize_tool_args`
    first: date placeholders copied from the prompt examples
@@ -395,7 +402,7 @@ PYTHONUTF8=1 python basic_questions_battery.py --gap 8 --only q17,q18,q19,q20,q2
 ## 11. Tests
 
 Backend suite (`cd backend && python -m pytest tests/ -p no:warnings -q`,
-300 passing) covers, chatbot-relevant:
+395 passing) covers, chatbot-relevant:
 
 - `tests/test_assistant.py` — loop behavior with fake decision
   clients: fetch-then-answer, narration retries per failure shape,
@@ -406,6 +413,8 @@ Backend suite (`cd backend && python -m pytest tests/ -p no:warnings -q`,
   persistence, `bn` force (prompt directive + Bangla fallbacks),
   Banglish shields, synth templates in Bangla, Bengali-numeral
   normalization, dashboard `language=bn` cache + honest fallback.
+- `tests/test_grounded_and_fast.py` — periods and subjects, attribution and
+  ranking checks, up-front fetch, turn deadline, fixed query counts.
 - `tests/test_eval.py` — harness aggregation, leakage detection,
   hermeticity.
 - `tests/test_insights.py` — Part A checker (the reality gate),
@@ -413,7 +422,7 @@ Backend suite (`cd backend && python -m pytest tests/ -p no:warnings -q`,
 - `tests/test_analytics.py` — tools, pipeline (incl. stale-run
   reaping), aggregators.
 
-Frontend (`cd frontend && npx vitest run`, 46 passing) covers the
+Frontend (`cd frontend && npx vitest run`, 53 passing) covers the
 text-only assistant panel, API client, the Protik language switch
 (`ProtikLanguage.test.jsx`), and the shell/sidebar navigation
 (`Sidebar.test.jsx`).

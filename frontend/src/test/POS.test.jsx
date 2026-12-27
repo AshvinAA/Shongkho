@@ -233,6 +233,47 @@ describe('POS checkout gating', () => {
     expect(screen.getByText(/cart is empty/i)).toBeInTheDocument()
   })
 
+  it('F9 charges once, with the payment method on screen', async () => {
+    const user = userEvent.setup()
+    customersApi.getCustomerByPhone.mockResolvedValue(CUSTOMER)
+    let finish
+    salesApi.checkout.mockReturnValue(new Promise((resolve) => { finish = resolve }))
+
+    renderPOS()
+    await user.click(await screen.findByTitle(/add cheap gadget/i))
+    await user.type(screen.getByLabelText(/phone number/i), '01800000001')
+    await user.tab()
+    await screen.findByText('Walkin Watson')
+    // The payment method is the LAST thing chosen before F9.
+    await user.click(screen.getByRole('button', { name: 'bKash' }))
+    await user.keyboard('{F9}{F9}')
+
+    expect(salesApi.checkout).toHaveBeenCalledTimes(1)
+    expect(salesApi.checkout.mock.calls[0][0].payment_method).toBe('bKash')
+
+    finish({
+      transaction_id: 43, date: '2026-09-21', time: '12:00:00',
+      payment_method: 'bKash', total_revenue: 25.0,
+      items: [{ product_id: 2, quantity: 1, retail_price_at_sale: 25.0, cost_price_at_sale: 10.0 }],
+    })
+    await screen.findByText(/sale #43 complete/i)
+    // The receipt names the product, and the shelf count has moved (3 -> 2).
+    expect(screen.queryByText('Product #2')).not.toBeInTheDocument()
+    expect(screen.getByText('2 in stock')).toBeInTheDocument()
+  })
+
+  it('Enter on an exact product ID beats a name containing the digits', async () => {
+    const user = userEvent.setup()
+    productsApi.listProducts.mockResolvedValue([
+      { ...PRODUCTS[0], product_id: 9, product_name: 'Oil 1L' },
+      { ...PRODUCTS[0], product_id: 1, product_name: 'Soap' },
+    ])
+    renderPOS()
+    await screen.findByTitle(/add soap/i)
+    await user.type(screen.getByLabelText(/find product/i), '1{Enter}')
+    expect(screen.getByLabelText('Remove Soap')).toBeInTheDocument()
+  })
+
   it('keeps the cart and shows the error when checkout fails', async () => {
     const user = userEvent.setup()
     customersApi.getCustomerByPhone.mockResolvedValue(CUSTOMER)

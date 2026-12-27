@@ -20,8 +20,8 @@ The agent loop, the memory split, and the response envelope:
   - store_id/owner_id is injected server-side everywhere; the LLM never
     supplies scope and never gets write access to anything.
 
-No DB transaction spans an LLM call: rows are committed per-turn, the
-LLM calls happen between commits.
+No DB transaction spans an LLM call: rows are committed per-turn and the
+session is released before every LLM round.
 
 LANGUAGE (docs/PROTIK_BANGLA_PLAN.md §1–§3): the language mode flows
 from the request (per-turn) or the owner's persisted preference —
@@ -33,12 +33,21 @@ import re
 import time
 from datetime import date, datetime, timedelta
 
-from analytics import insights, llm, tools
+import clock
+import models
+from analytics import grounding, insights, llm, questions, tools
 
 # Env-tunable limits (doc §4 defaults).
 WINDOW_TURNS = 8       # sliding-window projection size (turns)
 DAILY_CAP = 20         # assistant messages / day / store
 TOOL_CALL_CAP = 5      # hard agent-loop bound
+# One turn may use this many LLM budgets IN TOTAL. Every round used to
+# get a full budget of its own, so a bad turn could spin for minutes.
+TURN_BUDGETS = 2.0
+# Fetch the data a classified question needs BEFORE the first LLM round.
+# That removes one of the two round trips of a normal answer (the main
+# cost of a turn) and leaves the model nothing to answer from memory.
+PREFETCH = True
 
 # Text-only product: the charts live on the dashboard; the assistant's
 # deliverable is advice in prose. Tool payloads ground the numbers and
@@ -103,34 +112,18 @@ PREDICTION_REDIRECT_BN = (
     "পুরোনো বিক্রির ডেটা দেখে ভবিষ্যৎ বলা সম্ভব নয় — তবে চাইলে এই "
     "মাসের ধারাটা দেখিয়ে দিতে পারি।"
 )
-
-# Bangla fallbacks are not byte-identical to the English echo list, and
-# a Bangla canned line shipped as an ANSWER is exactly the echo failure
-# the echo shield exists for — block both spellings.
-_ECHO_PHRASE_BN_RE = re.compile(
-    r"(ব্যবসার সহ-পাইলট|হিসাব করতে পারলাম না)")
-
-# Question words that mark the ask as store-data-flavored: a no-data
-# double-fail on such a question must NOT ship the cheery co-pilot
-# line ("which product to push…") — it read as dodging the question.
-_DATA_HINT_RE = re.compile(
-    r"\b(sale|sales|sold|sell|revenue|profit|product|products|employee|"
-    r"staff|stock|inventory|order|orders|today|yesterday|week|month|"
-    r"trend|top|best|most|least|compare|how much|how many)\b", re.I)
-
-# Auto-fetch rescue (see _auto_tool_for): a question that names a
-# metric-word AND a time-word is unambiguously a data request — when
-# llama refuses to call the tool itself, the loop fetches for it.
-_AUTO_TOOL_HINT_RE = re.compile(
-    r"\b(how|what|who|which)\b.*\b(today|yesterday|this week|last week|"
-    r"this month|last month)\b", re.I)
-
-# Sentences that merely MENTION time words ("yesterday's bestseller",
-# "my sales this week were...") are statements/opinions, not requests
-# for current data — the rescue must not fire on them.
-_NOT_A_REQUEST_RE = re.compile(
-    r"\b(think|guess|opinion|was|were|had|has been|thanks|thank you|"
-    r"great|nice|good job)\b", re.I)
+# No tool reads customer data. The model used to answer "who is my best
+# customer?" with an EMPLOYEE's name and figures.
+CUSTOMER_REDIRECT = (
+    "I can't see customer spending from here — the Customers page lists "
+    "everyone with their total spend. I can help with sales, staff, "
+    "products and stock."
+)
+CUSTOMER_REDIRECT_BN = (
+    "এখান থেকে আমি কাস্টমারদের খরচের তথ্য দেখতে পাই না — Customers পেজে "
+    "সবার মোট কেনাকাটা আছে। বিক্রি, স্টাফ, পণ্য আর স্টক নিয়ে আমি সাহায্য "
+    "করতে পারি।"
+)
 
 # Live-found 3B failure: the model copies the prompt EXAMPLES' argument
 # PLACEHOLDERS ("start": "<today>") into real tool calls. Repair the
@@ -152,7 +145,8 @@ _ECHO_PHRASE_RE = re.compile(
     r"one day is not a firing case|"
     r"watch the gap across the whole week|"
     r"structured warning beats an abrupt exit|"
-    r"quite a bit! i watch your store)", re.I)
+    r"quite a bit! i watch your store|"
+    r"\bEMP_[AB]\b)", re.I)
 
 # Live turn 48: "how are you" fetched sales data and the synthesizer
 # answered a GREETING with "Your store took 0…". A conversational ask
@@ -189,7 +183,10 @@ _PREDICTION_RE = re.compile(
     r"|(?<![\u0980-\u09FF])(?:আগামী|পরের)\s*(?:মাস|সপ্তাহ|বছর)"
     r".*(?<![\u0980-\u09FF])(?:কত|কতটুকু|কিছু)"
     r"|(?<![\u0980-\u09FF])(?:বিক্রি|বিক্রয়)\s*(?:কত|কেমন)\s*(?:হবে|বাড়বে)"
-    r"|\bagami\s*(?:mas|month|week)\b", re.I)
+    r"|\bagami\s*(?:mas|month|week)\b"
+    r"|\b(?:predict|forecast)\b.{0,40}\b(?:sales|revenue|profit)\b"
+    r"|\bwill\s+(?:we|i|sales|revenue|profit)\b.{0,40}\b(?:next|tomorrow)\b",
+    re.I)
 PREDICTION_REDIRECT = ("I can't predict the future from past sales — but I "
                        "can show you how this month is trending, if that "
                        "helps.")
@@ -205,7 +202,11 @@ _BN_FALLBACKS = {
     CONVERSATION_FALLBACK: CONVERSATION_FALLBACK_BN,
     DATA_NO_REPLY_FALLBACK: DATA_NO_REPLY_FALLBACK_BN,
     PREDICTION_REDIRECT: PREDICTION_REDIRECT_BN,
+    CUSTOMER_REDIRECT: CUSTOMER_REDIRECT_BN,
 }
+# Fixed lines carry no information about the store. Left in the prompt
+# window the model imitates them ("try rephrasing?") on later questions.
+_CANNED = frozenset(_BN_FALLBACKS) | frozenset(_BN_FALLBACKS.values())
 
 
 def _bn_fallback_swap(reply: str) -> str:
@@ -276,65 +277,173 @@ _DOMAIN_HINTS = {
         r"kormochari|kormi|karmachari|durbol|chakri|chakri chere)\b"
         r"|(?<![\u0980-\u09FF])(?:কর্মচারী|কর্মী|স্টাফ|কর্মীরা|দুর্বল)", re.I),
     "product": re.compile(
-        r"\b(product|products|item|items|stock|inventory|sku|best.?seller|"
+        r"\b(product|products|item|items|stock(?!\s+market)|inventory|sku|best.?seller|"
         r"bestselling|most sold|push|"
         # Bangla/Banglish: পণ্য = product, মাল/জিনিস = goods/stuff,
         # স্টক = stock. (Bengali-block lookarounds — see the sales note.)
         r"ponno|mal|jinis|jinish|stok)\b"
         r"|(?<![\u0980-\u09FF])(?:পণ্য|স্টক|মাল)", re.I),
 }
-# Words that make a phrase NOT about employees even when other hints
-# fire ("best-selling product", "most sold item").
-_PRODUCT_OVERRIDE_RE = re.compile(
-    r"\b(product|products|item|items|sku|most sold|best.?seller)", re.I)
+# Which tool answers which subject, and where its rows live.
+_TOOL_FOR = {"sales": "get_sales_metrics",
+             "employee": "get_employee_performance",
+             "product": "get_top_products",
+             "stock": "get_stock_levels"}
+# "How are sales today AND who are my best employees" needs both halves;
+# "who SOLD the most" is only about people.
+_ALSO_SALES_RE = re.compile(
+    r"\b(?:sales|revenue|profit|bikri|labh)\b|বিক্রি|লাভ", re.I)
+_AND_RE = re.compile(r"\b(?:and|also|plus|ar|ebong)\b|&|এবং|\sআর\s", re.I)
+_FOLLOW_UP_RE = re.compile(
+    r"^\W*(?:and|what about|how about|also|or|then|ar|আর|এবং|তাহলে)\b|^\W*(?:আর|এবং|তাহলে)\s",
+    re.I)
 
 
-def _auto_fetch(db, owner_id: int, tool: str, args: dict,
-                executed: list, observations: list, accumulated: list,
-                telemetry: dict, context: dict,
-                message: str = "") -> bool:
+def _wants_both(message: str) -> bool:
+    text = message or ""
+    return bool(_ALSO_SALES_RE.search(text) and _AND_RE.search(text)
+                and _DOMAIN_HINTS["employee"].search(text))
+
+
+class _Turn:
     """
-    Deterministic rescue fetch shared by both rescue paths (narration
-    double-fail and refuse-on-classified-question). Executes the tool,
-    records it, and returns True when data landed. Exactly-once per
-    turn is enforced by the caller via telemetry["auto_fetch"].
-
-    Multi-part enrichment: an employee fetch on a question that ALSO
-    asks about sales ("how are we doing on sales today and who are my
-    best employees") additionally fetches same-range sales totals, so
-    one answer can cover both halves.
+    What one question is about, worked out once per turn: the names this
+    store knows, the subject, and the periods. A short follow-up ("and
+    last week?") inherits whatever it leaves out from the previous
+    question.
     """
-    print(f"[assistant] model would not fetch — auto-fetching {tool}")
+
+    def __init__(self, db, owner_id: int, message: str, previous: str = ""):
+        self.message = message or ""
+        self.today = clock.today()
+        self.employees = [row[0] for row in db.query(models.Employee.name).filter(
+            models.Employee.employer_id == owner_id) if row[0]]
+        self.products = [row[0] for row in db.query(models.Product.product_name)
+                         if row[0]]
+        self.follows = previous if (
+            previous and _FOLLOW_UP_RE.search(self.message)
+            and len(self.message.split()) <= 8) else ""
+        self.domain = self._subject(self.message)
+        if self.domain is None or (
+                self.follows and self.domain == "sales"
+                and not _ALSO_SALES_RE.search(self.message)):
+            self.domain = self._subject(self.follows) or self.domain
+        self.periods = questions.periods_in(self.message, self.today)
+        if not self.periods and self.follows:
+            self.periods = questions.periods_in(self.follows, self.today)
+
+    def _subject(self, text: str) -> str | None:
+        if not text:
+            return None
+        if _WORLD_KNOWLEDGE_RE.search(text) and not any(
+                _DOMAIN_HINTS[d].search(text) for d in ("sales", "product")):
+            return None
+        return questions.subject(
+            text, employee_names=self.employees,
+            product_names=self.products, hints=_DOMAIN_HINTS)
+
+    def named(self, names: list) -> list:
+        return (questions.names_mentioned(self.message, names)
+                or questions.names_mentioned(self.follows, names))
+
+
+def _plan_fetches(turn: _Turn, domain: str | None) -> list:
+    """
+    [(tool, args)] a correct model would call for this question, the
+    primary call first; empty when it does not ask for store data. Args
+    are always complete.
+
+    The period is the one the question NAMES. When it names none: the past
+    month for one particular product, otherwise today.
+    This used to be today regardless, so "best product last week" could
+    be answered with today's figures.
+    """
+    if domain is None:
+        # "How's today?" has no subject word but clearly asks about the
+        # store; a greeting names no period and needs no data.
+        if not turn.periods:
+            return []
+        domain = "sales"
+    if domain == "stock":
+        args, named = {}, turn.named(turn.products)
+        if len(named) == 1:
+            args["product_name"] = named[0]
+        return [("get_stock_levels", args)]
+
+    periods = turn.periods or [(turn.today, turn.today)]
+    if domain == "product" and not turn.periods and turn.named(turn.products):
+        # "Is Ghee selling at all?" is about lately, not this morning.
+        periods = [(turn.today - timedelta(days=29), turn.today)]
+
+    plan = []
+    for start, end in periods[:2]:
+        window = {"start": start.isoformat(), "end": end.isoformat()}
+        if domain == "employee":
+            args, named = dict(window), turn.named(turn.employees)
+            if len(named) == 1:
+                args["employee_name"] = named[0]
+            plan.append(("get_employee_performance", args))
+            if _wants_both(turn.message):
+                plan.append(("get_sales_metrics", dict(window)))
+        elif domain == "product":
+            text = turn.message.lower()
+            metric = ("profit" if re.search(r"\bprofit|\bmargin|\blabh\b|লাভ", text)
+                      else "units" if re.search(
+                          r"\bmost sold|\bunits?\b|\bquantity|how many", text)
+                      else "revenue")
+            args = {**window, "metric": metric, "limit": 5}
+            named = turn.named(turn.products)
+            if len(named) == 1:
+                args["product_name"] = named[0]
+            elif questions.wants_bottom(turn.message):
+                args["order"] = "bottom"
+            plan.append(("get_top_products", args))
+        else:
+            plan.append(("get_sales_metrics", dict(window)))
+    return plan
+
+
+def _model_view(payload: dict) -> dict:
+    """
+    What the MODEL sees of a tool result: no photo links, ids or
+    duplicated lists. Fewer tokens every round, and nothing that could be
+    mistaken for a business figure. The checker keeps the full payload.
+    """
+    drop = {"photo", "employee_id", "product_id", "key", "section",
+            "products_ranked"}
+
+    def clean(node):
+        if isinstance(node, dict):
+            return {k: clean(v) for k, v in node.items()
+                    if k not in drop and v is not None}
+        if isinstance(node, list):
+            return [clean(v) for v in node]
+        return node
+
+    view = clean(payload)
+    if len(payload.get("series") or []) <= 1:
+        view.pop("series", None)  # one bucket just repeats the totals
+        view.pop("best", None)
+    return view
+
+
+def _fetch(db, owner_id: int, tool: str, args: dict, *, executed: list,
+           observations: list, accumulated: list, telemetry: dict,
+           context: dict) -> bool:
+    """Run one tool and record it everywhere. True when data landed."""
     executed.append({"tool": tool, "args": args})
-    telemetry["auto_fetch"] = True
     try:
         payload = tools.execute(db, owner_id, tool, args)
     except ValueError as exc:
+        # Self-correction: the error text IS the observation.
         observations.append({"tool": tool, "error": str(exc)})
         telemetry["tool_errors"].append({"tool": tool, "error": str(exc)})
         context["tool_results"] = observations
         return False
-    accumulated.append({"tool": tool, "data": payload})
-    observations.append({"tool": tool, "result": payload})
+    accumulated.append({"tool": tool, "args": args, "data": payload})
+    observations.append({"tool": tool, "result": _model_view(payload)})
     telemetry["tool_calls_ok"] += 1
     context["tool_results"] = observations
-    if tool == "get_employee_performance" and message \
-            and _DOMAIN_HINTS["sales"].search(message) \
-            and not any(r.get("tool") == "get_sales_metrics"
-                        for r in accumulated):
-        try:
-            sargs = {k: args[k] for k in ("start", "end") if k in args}
-            payload2 = tools.execute(db, owner_id, "get_sales_metrics",
-                                     sargs)
-            executed.append({"tool": "get_sales_metrics", "args": sargs})
-            accumulated.append({"tool": "get_sales_metrics",
-                                "data": payload2})
-            observations.append({"tool": "get_sales_metrics",
-                                 "result": payload2})
-            telemetry["tool_calls_ok"] += 1
-            context["tool_results"] = observations
-        except ValueError:
-            pass  # enrichment is best-effort
     return True
 
 
@@ -361,7 +470,6 @@ def _today_bounds():
 
 def messages_today(db, owner_id: int) -> int:
     """Assistant turns persisted today — the doc §3.6 cap counter."""
-    import models
     start, end = _today_bounds()
     return db.query(models.AssistantMessage).filter(
         models.AssistantMessage.owner_id == owner_id,
@@ -374,7 +482,6 @@ def messages_today(db, owner_id: int) -> int:
 def persist_turn(db, owner_id: int, role: str, message: str,
                  tool_calls=None):
     """One assistant_messages row; committed by the caller's next commit."""
-    import models
     row = models.AssistantMessage(
         owner_id=owner_id,
         role=role,
@@ -388,7 +495,6 @@ def persist_turn(db, owner_id: int, role: str, message: str,
 
 def chat_history(db, owner_id: int, limit: int = 50):
     """Reload projection for the frontend: newest last, text-only."""
-    import models
     rows = (
         db.query(models.AssistantMessage)
         .filter(models.AssistantMessage.owner_id == owner_id)
@@ -399,7 +505,7 @@ def chat_history(db, owner_id: int, limit: int = 50):
     return [{
         "role": r.role,
         "message": r.message,
-        "created_at": r.created_at.isoformat() if r.created_at else None,
+        "created_at": clock.utc_iso(r.created_at),
     } for r in reversed(rows)]
 
 
@@ -408,7 +514,6 @@ def _window_projection(db, owner_id: int):
     The prompt projection (doc §3.2): last WINDOW_TURNS turns as
     {role, message, tool_names}. Payloads never re-enter the window.
     """
-    import models
     rows = (
         db.query(models.AssistantMessage)
         .filter(models.AssistantMessage.owner_id == owner_id)
@@ -421,174 +526,92 @@ def _window_projection(db, owner_id: int):
         "message": r.message,
         "tool_names": [tc.get("tool") for tc in (r.tool_calls or [])
                        if isinstance(tc, dict)],
-    } for r in reversed(rows)]
+    } for r in reversed(rows) if r.message not in _CANNED]
 
 
-def _auto_tool_for(db, owner_id: int, message: str, domain: str | None = None):
+def _sanitize_tool_args(turn: _Turn, tool: str, args: dict,
+                        history: list, calls_made: int = 0) -> dict:
     """
-    Deterministic rescue mapping for the auto-fetch: returns the
-    (tool, args) a correct model would have called for this question,
-    or None when the phrasing is not confidently mappable. Conservative
-    on purpose — a wrong auto-fetch wastes a round; a missed one just
-    degrades to the honest fallback as before. Args are ALWAYS complete
-    (an incomplete mapping would ValueError and rescue nothing).
+    Deterministic repair of the model's tool arguments.
 
-    Employee detection: a keyword OR a literal employee NAME of this
-    store in the question ("How much has Rahim sold today?" has no
-    keyword — the name IS the signal) — then the fetch is scoped to
-    that person via the tool's contains-match arg.
-    """
-    import models
-    text = message or ""
-    low = text.lower()
-    names = [e.name for e in
-             db.query(models.Employee)
-             .filter(models.Employee.employer_id == owner_id).all()
-             if e.name and e.name.lower() in low]
-    today = date.today().isoformat()
-    # Wrong-domain rescue: the model fetched the OTHER section and the
-    # relevance gate bounced it — fetch what the question actually
-    # asked about (worst employee → employee data, not products).
-    if domain == "employee":
-        args = {"start": today, "end": today}
-        if names:
-            args["employee_name"] = names[0]
-        return ("get_employee_performance", args)
-    if domain == "product":
-        return ("get_top_products",
-                {"start": today, "end": today, "metric": "revenue",
-                 "limit": 5})
-    if domain == "sales":
-        # A multi-part employee+sales ask already carries its employee
-        # fetch; add the same-day/week window for the totals half.
-        if _DOMAIN_HINTS["employee"].search(text) \
-                or any(e.name and e.name.lower() in low for e in (
-                    db.query(models.Employee)
-                    .filter(models.Employee.employer_id == owner_id).all())):
-            return ("get_sales_metrics",
-                    {"start": (date.today()
-                               - timedelta(days=6)).isoformat(),
-                     "end": today})
-        return ("get_sales_metrics", {"start": today, "end": today})
-    return ("get_sales_metrics", {"start": today, "end": today})
-
-
-def _sanitize_tool_args(db, owner_id: int, tool: str, args: dict,
-                        user_message: str) -> dict:
-    """
-    Deterministic arg repair for two live-found 3B copying failures:
-
-    - date placeholders copied from the prompt examples ("start":
-      "<today>", "<week ago>") become real ISO dates — a ValueError
-      round spent teaching date formats is a wasted round;
-    - an employee_name that appears NOWHERE in the user's message or
-      recent conversation is an example-name copy ("How much has Rahim
-      sold today?" in the prompt made the model scope every employee
-      fetch to Rahim or Karim) — dropping it widens the fetch to the
-      whole staff, which is what an unnamed question needs. A name the
-      user actually typed (this turn or a recent one) is kept.
+    - DATES: a period the owner actually named always wins. Models get
+      calendar arithmetic wrong or leave dates out; the resolver does not.
+      Without a stated period the model's own dates stand when they are
+      sane, else today.
+    - NAMES: an employee or product name that appears nowhere in the
+      conversation was copied from somewhere else. Dropping it widens the
+      fetch, which is what an unnamed question needs.
+    - Prompt placeholders ("<today>") become real dates.
 
     store_id/owner_id stay server-injected; nothing else is trusted.
     """
-    import models
     args = dict(args or {})
-    today = date.today()
-    for key in ("start", "end"):
-        raw = str(args.get(key, "")).strip().lower()
-        if raw in _DATE_LITERALS:
-            args[key] = (today
-                         - timedelta(days=_DATE_LITERALS[raw])).isoformat()
+    today = turn.today
 
-    # Gemini-observed: the decision schema marks every arg optional, so
-    # the model omits dates entirely ("args": {}) and the tool
-    # ValueErrors. The question text itself determines the window —
-    # infer it deterministically instead of spending a counted round on
-    # a corrective retry the model ignores (live: five identical
-    # empty-args calls burned the whole cap in one turn).
-    low = (user_message or "").lower()
-    # Literal ISO dates in the question outrank keyword inference:
-    # "total sales between 2026-09-21 and 2026-09-27" is explicit —
-    # no guessing (live q15: the keyword fallback answered "today"
-    # for a stated 7-day range).
-    explicit = []
-    for raw in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", low):
-        try:
-            explicit.append(date.fromisoformat(raw))
-        except ValueError:
-            pass  # shape-valid but not a real date (e.g. 2026-02-30)
-    if len(explicit) >= 2:
-        window = (min(explicit[:2]), max(explicit[:2]))
-    elif len(explicit) == 1:
-        window = (explicit[0], explicit[0])
-    elif "yesterday" in low:
-        window = (today - timedelta(days=1), today - timedelta(days=1))
-    elif "last week" in low:
-        this_monday = today - timedelta(days=today.weekday())
-        window = (this_monday - timedelta(days=7),
-                  this_monday - timedelta(days=1))
-    elif "week" in low:
-        window = (today - timedelta(days=6), today)
-    elif "last month" in low:
-        first_this = today.replace(day=1)
-        prev_first = (first_this - timedelta(days=1)).replace(day=1)
-        window = (prev_first, first_this - timedelta(days=1))
-    elif "month" in low:
-        window = (today.replace(day=1), today)
-    else:
-        window = (today, today)
-    filled = False
-    for key, day in (("start", window[0]), ("end", window[1])):
-        if not str(args.get(key) or "").strip():
-            args[key] = day.isoformat()
-            filled = True
-    if filled:
-        print("[assistant] filled missing date args from the question: "
-              f"start={args.get('start')} end={args.get('end')}")
+    if tool == "get_stock_levels":
+        for key in ("start", "end"):
+            args.pop(key, None)
+    elif tool in tools.REGISTRY:
+        for key in ("start", "end"):
+            raw = str(args.get(key) or "").strip().lower()
+            if raw in _DATE_LITERALS:
+                args[key] = (today - timedelta(
+                    days=_DATE_LITERALS[raw])).isoformat()
+        asked = [(s.isoformat(), e.isoformat()) for s, e in turn.periods]
+        given = (str(args.get("start") or ""), str(args.get("end") or ""))
+        if asked:
+            # With two periods ("this week vs last week") the model may
+            # fetch either, so only a range nobody asked for is replaced.
+            if given not in asked:
+                given = asked[min(calls_made, len(asked) - 1)]
+            args["start"], args["end"] = given
+        else:
+            args["start"], args["end"] = _sane_range(*given, today)
 
-    if tool == "get_employee_performance" and args.get("employee_name"):
-        needle = str(args["employee_name"]).strip().lower()
-        if needle:
-            hay = (user_message or "").lower()
-            for turn in _window_projection(db, owner_id):
-                if turn.get("role") != "user":
-                    continue  # assistant echoes taught the model fake names
-                hay += " " + (turn.get("message") or "").lower()
-            if needle not in hay:
-                print(f"[assistant] dropped example-copied employee_name "
-                      f"{args['employee_name']!r} — not in the conversation")
-                args.pop("employee_name", None)
+    def known(key: str, names: list) -> None:
+        name = args.get(key)
+        if not name:
+            return
+        said = " ".join([turn.message] + [
+            h.get("message") or "" for h in history if h.get("role") == "user"])
+        full = questions.names_mentioned(str(name), names)
+        if questions.names_mentioned(said, full or [str(name)]):
+            return
+        print(f"[assistant] dropped {key} {name!r} — not in the conversation")
+        args.pop(key, None)
+
+    known("employee_name", turn.employees)
+    known("product_name", turn.products)
+    if tool == "get_top_products" and not args.get("order") \
+            and questions.wants_bottom(turn.message):
+        args["order"] = "bottom"
     return args
+
+
+def _sane_range(start: str, end: str, today: date):
+    """
+    The model's dates when usable, today otherwise. Unparseable text is
+    passed through so the tool can explain the format; a range in the
+    future or years back is a model mixing up its calendar.
+    """
+    if not start and not end:
+        return today.isoformat(), today.isoformat()
+    start, end = start or end, end or start
+    try:
+        s, e = date.fromisoformat(start), date.fromisoformat(end)
+    except ValueError:
+        return start, end
+    if s > today or e < today - timedelta(days=3 * 365):
+        return today.isoformat(), today.isoformat()
+    return s.isoformat(), min(e, today).isoformat() if e >= s else end
 
 
 def _question_domain(db, owner_id: int, message: str) -> str | None:
     """
-    'sales' | 'employee' | 'product' | None — which data domain the
-    question is ABOUT. Employee detection includes literal employee
-    NAMES of this store ("How is Rahim doing?" mentions no keyword).
-    Product hints override employee hints ("best-selling PRODUCT" is a
-    product question); employee hints override sales hints (a multi-part
-    "sales today AND who are my best employees" is answered from the
-    employee lane, with sales totals appended when fetched); anything
-    ambiguous returns None and is gated as before.
+    'sales' | 'employee' | 'product' | 'stock' | None — which data the
+    question is ABOUT (see questions.subject for the rules).
     """
-    import models
-    text = message or ""
-    if _DOMAIN_HINTS["product"].search(text):
-        return "product"
-    if _DOMAIN_HINTS["employee"].search(text):
-        if _PRODUCT_OVERRIDE_RE.search(text):
-            return "product"
-        return "employee"
-    # A literal employee NAME outranks the sales hints: "How much has
-    # Rahim SOLD today?" is an employee question, not a store-wide one.
-    low = text.lower()
-    for e in (db.query(models.Employee)
-              .filter(models.Employee.employer_id == owner_id).all()):
-        if e.name and e.name.lower() in low:
-            return "employee"
-    if _DOMAIN_HINTS["sales"].search(text):
-        return "sales"
-    return None
+    return _Turn(db, owner_id, message).domain
 
 
 def _tools_summary() -> str:
@@ -602,17 +625,29 @@ def _tools_summary() -> str:
 # ---------------------------------------------------------
 # Narration check (doc §3.4) — same checker as Part A
 # ---------------------------------------------------------
+def _payloads(tool_results: list) -> list:
+    return [r["data"] for r in tool_results
+            if isinstance(r, dict) and isinstance(r.get("data"), dict)]
+
+
 def _narration_grounded(message: str, tool_results: list) -> bool:
-    """
-    Every number in the final message must trace to the accumulated
-    tool results. Reuses Part A's tolerant checker verbatim: the
-    results form the grounding bundle, checked as a whole.
-    """
+    """Every number in the message exists in this turn's tool results."""
     if not tool_results:
         # No data was fetched: only number-free prose is acceptable.
         return not insights._numbers_in(message)  # noqa: SLF001
-    bundle = {"results": tool_results}
-    return insights._check_text(message, bundle, "bundle")  # noqa: SLF001
+    return insights._check_text(  # noqa: SLF001
+        message, {"results": _payloads(tool_results)}, "bundle")
+
+
+def _narration_attributed(message: str, tool_results: list) -> bool:
+    """
+    The numbers sit with their real owner and "X leads" is true. The
+    number check alone passed "Mim made 41,050" when that was Rahim's
+    figure: every digit real, the sentence false.
+    """
+    data = _payloads(tool_results)
+    return (grounding.attribution_ok(message or "", data)
+            and grounding.ranking_ok(message or "", data))
 
 
 def _narration_relevant(message: str, tool_results: list,
@@ -628,10 +663,7 @@ def _narration_relevant(message: str, tool_results: list,
     if domain is None or not tool_results:
         return True
     have = {r.get("tool") for r in tool_results if isinstance(r, dict)}
-    wanted = ({"get_employee_performance"} if domain == "employee"
-              else {"get_top_products"} if domain == "product"
-              else {"get_sales_metrics"})
-    if have & wanted:
+    if _TOOL_FOR.get(domain) in have:
         return True
     # Wrong-domain numbers present: allow only if the message contains
     # NO numbers at all (pure qualitative advice — which the
@@ -639,67 +671,42 @@ def _narration_relevant(message: str, tool_results: list,
     return not insights._numbers_in(message)  # noqa: SLF001
 
 
-def _mentions_any(message: str, names: list) -> bool:
-    """Whole-word containment (a plain substring test would let a name
-    like 'Ali' ride inside 'quality')."""
-    text = message or ""
-    for name in names:
-        if len(name or "") >= 2 and re.search(
-                rf"\b{re.escape(name)}\b", text, re.I):
-            return True
-    return False
-
-
 def _narration_specific(message: str, domain: str | None,
                         accumulated: list) -> bool:
     """
-    SPECIFICITY gate — the third narration gate. A live-found failure:
-    a lay-off question answered with number-free, entity-free hedging
-    ("the trailing seller", "the gap is significant") sailed through
-    the reality and relevance gates because there was nothing FALSE in
-    it — there was just nothing in it. On a classified data question,
-    the answer must quote the data: an employee/product answer must
-    NAME at least one entity from the right tool's payload; a sales
-    answer must carry at least one number from the totals.
-
-    STRICT on empty payloads: a zero-sales day must be ANSWERED (the
-    synthesizer's honest empty-period line), not hedged around — an
-    empty employee/product list still demands a named entity (the
-    employee domain always has staff to name once fetched) and an
-    empty totals block waives only the sales branch (nothing to
-    quote).
+    SPECIFICITY gate. A lay-off question answered with "the trailing
+    seller" and "the gap is significant" is not false, there is just
+    nothing in it. On a classified question an employee/product answer
+    must NAME somebody from the right payload, and a sales answer must
+    carry at least one number. An empty payload waives this: there is
+    nothing real to name yet.
     """
-    if domain not in ("employee", "product", "sales"):
+    if domain not in _TOOL_FOR:
         return True
-    wanted_tool = ({"get_employee_performance"} if domain == "employee"
-                   else {"get_top_products"} if domain == "product"
-                   else {"get_sales_metrics"})
-    res = next((r for r in reversed(accumulated)
-                if isinstance(r, dict) and r.get("tool") in wanted_tool),
-               None)
+    data = _latest(accumulated, _TOOL_FOR[domain])
     if domain == "sales":
-        tot = ((res or {}).get("data") or {}).get("totals") or {}
-        if not tot:
-            return True  # nothing fetched / nothing to quote
-        return bool(insights._numbers_in(message or ""))
-    key = "employees" if domain == "employee" else "products"
-    entities = ((res or {}).get("data") or {}).get(key) or []
-    names = [e.get("name") for e in entities
-             if isinstance(e, dict) and e.get("name")]
-    if not names:
-        # Empty right-domain payload: nothing real to name yet. The
-        # rescue ladder will fetch/answer; hedged prose still passes
-        # here because the failure is upstream (no data), not in the
-        # wording.
-        return True
-    return _mentions_any(message, names)
+        return not (data or {}).get("totals") \
+            or bool(insights._numbers_in(message or ""))  # noqa: SLF001
+    if domain != "stock" and not (data or {}).get(
+            "employees" if domain == "employee" else "products"):
+        return True  # nobody sold anything: there is nobody to single out
+    names = grounding.entity_names([data or {}])
+    if domain == "stock" and not (data or {}).get("low_stock_count"):
+        return True  # "everything is well stocked" names nobody, rightly
+    return bool(grounding.find_entities(message or "", names))
+
+
+def _latest(accumulated: list, tool: str) -> dict | None:
+    return next((r["data"] for r in reversed(accumulated)
+                 if isinstance(r, dict) and r.get("tool") == tool), None)
 
 
 def _gates_pass(message: str, accumulated: list,
                 domain: str | None) -> bool:
-    """All three narration gates together — used by the post-loop gate
-    and the shipped_grounded invariant."""
+    """All narration gates together — used by the post-loop gate and the
+    shipped_grounded invariant."""
     return (_narration_grounded(message, accumulated)
+            and _narration_attributed(message, accumulated)
             and _narration_relevant(message, accumulated, domain)
             and _narration_specific(message, domain, accumulated))
 
@@ -707,179 +714,234 @@ def _gates_pass(message: str, accumulated: list,
 # ---------------------------------------------------------
 # Deterministic final synthesis (auto-fetch path)
 # ---------------------------------------------------------
+def _names_list(names: list, bangla: bool) -> str:
+    shown = names[:5]
+    if len(names) > 5:
+        shown = shown + (["আরও কয়েকজন"] if bangla else ["others"])
+    if len(shown) == 1:
+        return shown[0]
+    joiner = " ও " if bangla else " and "
+    return ", ".join(shown[:-1]) + joiner + shown[-1]
+
+
+def _label_for(data: dict, args: dict | None):
+    """(English, Bangla) name of the period a payload covers."""
+    rng = args if (args or {}).get("start") else (data.get("range") or {})
+    try:
+        return questions.period_label(date.fromisoformat(rng["start"]),
+                                      date.fromisoformat(rng["end"]),
+                                      clock.today())
+    except (KeyError, TypeError, ValueError):
+        return "over that period", "এই সময়ে"
+
+
+def _synth_employee(data: dict, label: str, label_bn: str, bn: bool) -> str:
+    person = data.get("employee_filter")
+    lanes = [e for e in data.get("employees") or []
+             if person or not e.get("is_owner")]
+    idle = data.get("no_sales") or []
+    if person:
+        # One person was looked up. Say what THEY did and claim nothing
+        # about the rest of the team, which this payload does not show.
+        if not lanes:
+            return (f"{label_bn} {person}-এর কোনো বিক্রি রেকর্ড হয়নি। সিদ্ধান্তের আগে "
+                    "দেখে নিন তিনি তখন কাজে ছিলেন কি না।" if bn else
+                    f"{person} has no sales recorded {label}. Check whether "
+                    "they were working before you read anything into it.")
+        e = lanes[0]
+        return (f"{label_bn} {person} করেছেন {e['revenue']} আয়, {e['orders']} অর্ডার "
+                f"(লাভ {e['profit']})। বড় সিদ্ধান্তের আগে টিমের বাকিদের সাথে "
+                "মিলিয়ে দেখুন।" if bn else
+                f"{person} brought in {e['revenue']} in revenue across "
+                f"{e['orders']} orders (profit {e['profit']}) {label}. Compare "
+                "that with the rest of the team before any big decision.")
+    if not lanes:
+        return (f"{label_bn} এখনো কোনো কর্মীর বিক্রি আসেনি — অর্ডার এলে আমি আপনার "
+                "টিমকে র‍্যাঙ্ক করে দেখাব।" if bn else
+                f"No staff sales have been recorded {label} — once orders "
+                "land, I can rank your team and flag the gap worth coaching.")
+    top, trail = lanes[0], lanes[-1]
+    if bn:
+        out = (f"{label_bn} {top['name']} স্টাফদের মধ্যে এগিয়ে — {top['revenue']} আয়, "
+               f"{top['orders']} অর্ডার (লাভ {top['profit']})।")
+    else:
+        out = (f"{top['name']} leads your staff with {top['revenue']} in "
+               f"revenue across {top['orders']} orders (profit "
+               f"{top['profit']}) {label}.")
+    if idle:
+        who = _names_list(idle, bn)
+        return out + (
+            f" {who}-এর কোনো বিক্রি নেই — আগে দেখুন তাঁরা কাজে ছিলেন কি না।" if bn else
+            f" No sales at all from {who} — check whether they were working "
+            "before you judge that.")
+    if len(lanes) == 1:
+        return out
+    return out + (
+        f" {trail['name']} পিছিয়ে — {trail['revenue']} ({trail['orders']} অর্ডার)। "
+        "এই ব্যবধান নিয়ে কথা বলা দরকার — শেখান, বাদ দেবেন না।" if bn else
+        f" {trail['name']} trails at {trail['revenue']} "
+        f"({trail['orders']} orders). That gap is worth a conversation "
+        "before it becomes a trend — coach, don't cut.")
+
+
+def _synth_product(data: dict, label: str, label_bn: str, bn: bool) -> str:
+    rows = data.get("products") or []
+    if not rows:
+        return (f"{label_bn} এখনো কোনো পণ্যের বিক্রি আসেনি — অর্ডার এলে আমি আপনার "
+                "পণ্যগুলো র‍্যাঙ্ক করে বলব কোনটায় চাপ দেবেন।" if bn else
+                f"No product sales have been recorded {label} — once orders "
+                "land, I can rank your products and pick what to push.")
+    lead = rows[0]
+    if data.get("product_filter"):
+        if not lead["units"]:
+            return (f"{label_bn} {lead['name']} একটিও বিক্রি হয়নি। বান্ডল অফার বা "
+                    "সামনের তাকে রেখে দেখুন।" if bn else
+                    f"{lead['name']} has not sold at all {label}. Try a "
+                    "bundle or a front-shelf spot before you reorder it.")
+        return (f"{label_bn} {lead['name']}: {lead['units']} ইউনিট, {lead['revenue']} "
+                f"আয়, {lead['profit']} লাভ।" if bn else
+                f"{lead['name']} sold {lead['units']} units {label}: "
+                f"{lead['revenue']} in revenue, {lead['profit']} profit.")
+    if data.get("order") == "bottom":
+        unsold = [r["name"] for r in rows if not r["units"]]
+        if unsold:
+            who = _names_list(unsold, bn)
+            return (f"{label_bn} একটিও বিক্রি হয়নি: {who}। নতুন অর্ডারের আগে অফার বা "
+                    "ভালো জায়গায় রেখে দেখুন।" if bn else
+                    f"Nothing sold {label} from: {who}. Try an offer or a "
+                    "better shelf spot before you reorder.")
+        return (f"{label_bn} সবচেয়ে কম বিক্রি {lead['name']} — {lead['units']} ইউনিট, "
+                f"{lead['revenue']} আয়।" if bn else
+                f"{lead['name']} is your slowest product {label} — "
+                f"{lead['units']} units, {lead['revenue']} revenue. Try an "
+                "offer before you reorder it.")
+    metric = data.get("metric", "revenue")
+    if bn:
+        metric_bn = {"revenue": "আয়", "profit": "লাভ",
+                     "units": "ইউনিট"}.get(metric, "আয়")
+        return (f"{label_bn} সেরা পণ্য {lead['name']} ({metric_bn}) — "
+                f"{lead['revenue']} আয়, {lead['units']} ইউনিট, {lead['profit']} লাভ। "
+                "ধারা থাকা পর্যন্ত এটাতেই চাপ দিন।")
+    return (f"{lead['name']} is your top product by {metric} {label} — "
+            f"{lead['revenue']} revenue, {lead['units']} units, "
+            f"{lead['profit']} profit. Worth pushing while the trend holds.")
+
+
+def _synth_stock(data: dict, bn: bool) -> str:
+    rows = data.get("products") or []
+    if not rows:
+        return ("এখনো কোনো পণ্য যোগ করা হয়নি।" if bn
+                else "There are no products in your inventory yet.")
+    if data.get("product_filter"):
+        r = rows[0]
+        return (f"{r['name']} এখন স্টকে আছে {r['stock_quantity']}টি।" if bn else
+                f"You have {r['stock_quantity']} of {r['name']} in stock "
+                "right now.")
+    limit = data.get("low_stock_threshold", 0)
+    low = [r for r in rows if r["stock_quantity"] <= limit]
+    if not low:
+        r = rows[0]
+        return (f"কোনো পণ্য প্রায় শেষ নয়। সবচেয়ে কম আছে {r['name']} — "
+                f"{r['stock_quantity']}টি।" if bn else
+                f"Nothing is running low. The lowest is {r['name']} with "
+                f"{r['stock_quantity']} left.")
+    listed = ", ".join(f"{r['name']} ({r['stock_quantity']})" for r in low[:5])
+    return (f"এগুলো আগে আনতে হবে: {listed}।" if bn else
+            f"Restock these first: {listed}.")
+
+
+def _synth_sales(data: dict, label: str, label_bn: str, bn: bool) -> str:
+    tot = data.get("totals") or {}
+    if (tot.get("orders") or 0) > 0:
+        return (f"{label_bn} দোকানের আয় {tot.get('revenue')} — {tot.get('orders')} "
+                f"অর্ডার (লাভ {tot.get('profit')})।" if bn else
+                f"Your store took {tot.get('revenue')} in revenue across "
+                f"{tot.get('orders')} orders (profit {tot.get('profit')}) "
+                f"{label}.")
+    if label == "today":
+        return ("আজ এখনো কোনো বিক্রি হয়নি — দিন এখনো বাকি। অর্ডার এলে আয়, লাভ আর "
+                "সেরা সময়গুলো ভেঙে দেখাতে পারব।" if bn else
+                "No sales were recorded today yet — the day is still open. "
+                "Once orders come in, I can break down revenue, profit and "
+                "your best hours.")
+    return (f"{label_bn} কোনো বিক্রি রেকর্ড হয়নি।" if bn else
+            f"No sales were recorded {label}.")
+
+
 def _synth_answer(user_message: str, domain: str | None,
                   accumulated: list, force_bn: bool = False) -> str | None:
     """
     Template answer built DIRECTLY from a right-domain tool payload —
-    the no-LLM end of the rescue ladder. When the loop has fetched the
-    data the question needs and the 3B model still cannot narrate it,
-    a plain correct answer beats an honest apology. Returns None when
-    no template fits (then the honest fallback ships as before).
-    Every number is copied verbatim from the payload, so the checker
-    passes by construction.
+    the no-LLM end of the rescue ladder. When the loop has the data and
+    the model still cannot narrate it, a plain correct answer beats an
+    honest apology. Returns None when no template fits (then the honest
+    fallback ships). Every number is copied verbatim from the payload.
 
-    `force_bn`: Bangla template variants (plan §3) — a deterministic
-    answer must speak the conversation's language. Numbers stay Western
-    digits and names stay original-script, so the checker is unaffected.
+    `force_bn`: Bangla templates (plan §3). Numbers stay Western digits
+    and names stay original-script, so the checker is unaffected.
 
-    GUARD (live turn 48): a conversational ask ("how are you") is
-    never synthesized — no matter what data sits in `accumulated`.
+    A purely conversational ask ("how are you") is never synthesized, no
+    matter what data sits in `accumulated`.
     """
-    if _CONVERSATION_ASK_RE.search(user_message or ""):
+    if domain is None and _CONVERSATION_ASK_RE.search(user_message or ""):
         return None
-    res = next((r for r in reversed(accumulated)
-                if isinstance(r, dict) and r.get("tool")
-                == "get_employee_performance"), None)
-    multi = (domain == "employee"
-             and _DOMAIN_HINTS["sales"].search(user_message or ""))
-    if res and domain == "employee" and not multi:
-        lanes = [e for e in (res["data"].get("employees") or [])
-                 if not e.get("is_owner")]
-        if lanes:
-            top, trail = lanes[0], lanes[-1]
-            if (top["name"] == trail["name"]
-                    and (top["orders"] or 0) > 0):
-                # Single-lane payload (live turn 36: the fetch was
-                # scoped to one person, or only one employee sold in
-                # range) — "X leads … X trails" is nonsense. Answer
-                # the question with the one honest data point.
-                if force_bn:
-                    return (f"{top['name']} এই সময়ে আপনার স্টাফদের মধ্যে "
-                            f"একমাত্র বিক্রিতে ছিলেন: {top['revenue']} আয়, "
-                            f"{top['orders']} অর্ডার (লাভ {top['profit']})। "
-                            "তুলনা করার মতো কেউ নেই — পুরো ছবিটা "
-                            "ড্যাশবোর্ডের employee race-এ দেখুন।")
-                return (f"{top['name']} is the only member of your staff "
-                        f"with sales in this period: {top['revenue']} in "
-                        f"revenue across {top['orders']} orders (profit "
-                        f"{top['profit']}). There is no gap to compare "
-                        "against yet — check the dashboard's employee "
-                        "race for the full picture.")
-            if not lanes[0].get("orders"):
-                # Zero-sales period: nobody has numbers. The honest
-                # answer IS the empty state — never an apology.
-                if force_bn:
-                    return ("এই সময়ে এখনো কোনো কর্মীর বিক্রি আসেনি — "
-                            "অর্ডার এলে আমি আপনার টিমকে র‍্যাঙ্ক করে "
-                            "দেখাব।")
-                return ("No staff sales have been recorded in this "
-                        "period yet — once orders land, I can rank "
-                        "your team and flag the gap worth coaching.")
-            if force_bn:
-                return (f"{top['name']} স্টাফদের মধ্যে এগিয়ে — "
-                        f"{top['revenue']} আয়, {top['orders']} অর্ডার "
-                        f"(লাভ {top['profit']})। {trail['name']} পিছিয়ে — "
-                        f"{trail['revenue']} ({trail['orders']} অর্ডার)। "
-                        "এই ব্যবধান নিয়ে কথা বলা দরকার — শেখান, "
-                        "বাদ দেবেন না।")
-            return (f"{top['name']} leads your staff with "
-                    f"{top['revenue']} in revenue across "
-                    f"{top['orders']} orders (profit {top['profit']}). "
-                    f"{trail['name']} trails at {trail['revenue']} "
-                    f"({trail['orders']} orders)."
-                    + " That gap is worth a conversation before it "
-                    "becomes a trend — coach, don't cut.")
-        if force_bn:
-            return ("এই সময়ে এখনো কোনো কর্মীর বিক্রি আসেনি — অর্ডার এলে "
-                    "আমি আপনার টিমকে র‍্যাঙ্ক করে দেখাব।")
-        return ("No staff sales show up for this period yet — once "
-                "orders land, I can rank your team and flag the gap "
-                "worth coaching.")
-    prod = next((r for r in reversed(accumulated)
-                 if isinstance(r, dict) and r.get("tool")
-                 == "get_top_products"), None)
-    if prod and domain == "product":
-        rows = prod["data"].get("products") or []
-        if rows:
-            lead = rows[0]
-            metric_word = prod["data"].get("metric", "revenue")
-            if force_bn:
-                metric_bn = {"revenue": "আয়", "profit": "লাভ",
-                             "units": "ইউনিট"}.get(metric_word, "আয়")
-                return (f"{lead['name']} এই সময়ের সেরা পণ্য ({metric_bn}) "
-                        f"— {lead['revenue']} আয়, {lead['units']} ইউনিট, "
-                        f"{lead['profit']} লাভ। ধারা থাকা পর্যন্ত এটাতেই "
-                        "চাপ দিন।")
-            return (f"{lead['name']} is your top product by "
-                    f"{metric_word} — "
-                    f"{lead['revenue']} revenue, {lead['units']} units, "
-                    f"{lead['profit']} profit. Worth pushing hard this "
-                    "week while the trend holds.")
-        if force_bn:
-            return ("এই সময়ে এখনো কোনো পণ্যের বিক্রি আসেনি — অর্ডার এলে "
-                    "আমি আপনার পণ্যগুলো র‍্যাঙ্ক করে বলব কোনটায় চাপ "
-                    "দেবেন।")
-        return ("No product sales show up for this period yet — once "
-                "orders land, I can rank your products and pick what "
-                "to push.")
-    # SALES template — the primary synthesis for a classified sales
-    # question. The range label comes from the args actually executed.
-    sales = next((r for r in reversed(accumulated)
-                  if isinstance(r, dict) and r.get("tool")
-                  == "get_sales_metrics"), None)
-    multi = (domain == "employee"
-             and _DOMAIN_HINTS["sales"].search(user_message or ""))
-    # Sales template: fires for classified sales questions AND
-    # unclassified store-wide asks ("How's today?" — domain None).
-    # Wrong-domain product/employee asks stay blocked (their own
-    # templates handle them; a product question must never be answered
-    # with store totals). The conversation-ask guard above already
-    # keeps greetings away from this template.
-    if sales and (domain in ("sales", None) or multi):
-        tot = sales["data"].get("totals") or {}
-        rng = ((sales.get("args") or {})
-               or ((sales["data"] or {}).get("range") or {}))
-        s, e = rng.get("start"), rng.get("end")
-        today = date.today().isoformat()
-        # NO calendar dates in the label: the checker only grounds
-        # numbers against payload VALUES, and "2026-09-19" in prose is
-        # a fabricated-number verdict waiting to happen.
-        if s == e == today:
-            label, label_bn = "today", "আজ"
-        elif s == e == (date.today() - timedelta(days=1)).isoformat():
-            label, label_bn = "yesterday", "গতকাল"
-        else:
-            label, label_bn = "over that period", "এই সময়ে"
-        if tot and (tot.get("orders") or 0) > 0:
-            if force_bn:
-                base = (f"{label_bn} দোকানের আয় {tot.get('revenue')} — "
-                        f"{tot.get('orders')} অর্ডার "
-                        f"(লাভ {tot.get('profit')})।")
-            else:
-                base = (f"Your store took {tot.get('revenue')} in revenue "
-                        f"across {tot.get('orders')} orders (profit "
-                        f"{tot.get('profit')}) {label}.")
-        elif force_bn:
-            base = (f"{label_bn} কোনো বিক্রি হয়নি — দিন এখনো বাকি। "
-                    "অর্ডার এলে আয়, লাভ আর সেরা সময়গুলো ভেঙে "
-                    "দেখাতে পারব।")
-        else:
-            base = (f"No sales were recorded {label} yet — the day is "
-                    "still open. Once orders come in, I can break down "
-                    "revenue, profit and your best hours.")
-        # Multi-part questions (live: "sales today AND who are my best
-        # employees"): append the employee lane when the data is in
-        # hand, so the single answer covers both halves.
-        if res and domain == "employee":
-            lanes = [x for x in (res["data"].get("employees") or [])
-                     if not x.get("is_owner")]
-            if lanes:
-                top = lanes[0]
-                if force_bn:
-                    base += (f" {top['name']} স্টাফদের মধ্যে এগিয়ে — "
-                             f"{top['revenue']} আয়, {top['orders']} "
-                             "অর্ডার।")
-                else:
-                    base += (f" {top['name']} leads your staff with "
-                             f"{top['revenue']} in revenue across "
-                             f"{top['orders']} orders.")
-        return base
-    return None
+
+    def latest(tool):
+        # The FIRST successful fetch covers the period asked about first.
+        return next((r for r in accumulated if isinstance(r, dict)
+                     and r.get("tool") == tool and r.get("data")), None)
+
+    if domain == "stock":
+        res = latest("get_stock_levels")
+        return _synth_stock(res["data"], force_bn) if res else None
+
+    if domain == "product":
+        res = latest("get_top_products")
+        if not res:
+            return None
+        return _synth_product(
+            res["data"], *_label_for(res["data"], res.get("args")), force_bn)
+
+    parts = []
+    both = domain == "employee" and _wants_both(user_message)
+    # Store totals answer a sales question and an unclassified store-wide
+    # ask ("How's today?"), never a question about people or products.
+    if domain in ("sales", None) or both:
+        seen = []
+        for res in accumulated:
+            if res.get("tool") != "get_sales_metrics" or not res.get("data"):
+                continue
+            labels = _label_for(res["data"], res.get("args"))
+            if labels not in seen and len(seen) < 2:
+                seen.append(labels)
+                parts.append(_synth_sales(res["data"], *labels, force_bn))
+    if domain == "employee":
+        res = latest("get_employee_performance")
+        if res:
+            parts.append(_synth_employee(
+                res["data"], *_label_for(res["data"], res.get("args")),
+                force_bn))
+    return " ".join(parts) or None
 
 
 # ---------------------------------------------------------
 # The agent loop (doc §3.4)
 # ---------------------------------------------------------
+def answer_from_data(db, owner_id: int, question: str) -> tuple:
+    """
+    Answer a store question without the LLM: (message, tool_calls). The
+    demo seeder uses it so that example conversations quote real figures.
+    """
+    turn = _Turn(db, owner_id, question)
+    executed, accumulated = [], []
+    for tool, args in _plan_fetches(turn, turn.domain):
+        _fetch(db, owner_id, tool, args, executed=executed, observations=[],
+               accumulated=accumulated, context={},
+               telemetry={"tool_errors": [], "tool_calls_ok": 0})
+    return (_synth_answer(question, turn.domain, accumulated)
+            or FALLBACK_MESSAGE), executed
+
+
 def handle_message(db, owner_id: int, user_message: str,
                    language: str | None = None) -> dict:
     """
@@ -890,7 +952,7 @@ def handle_message(db, owner_id: int, user_message: str,
     by the UI; None falls back to the owner's persisted preference,
     then 'auto'. 'bn' forces Bangla everywhere (prompt directive +
     deterministic fallbacks + synth templates); 'auto' mirrors the
-    language the owner wrote in; 'en' is the historical behavior.
+    language the owner wrote in; 'en' always answers in English.
 
     Raises AssistantUnavailable (-> 503) when the LLM is not configured,
     DailyCapReached (-> 429) when today's budget is spent. Never raises
@@ -906,16 +968,13 @@ def handle_message(db, owner_id: int, user_message: str,
     # Resolve the language mode: request value (validated by the schema)
     # > the owner's persisted preference (plan §1) > 'auto'. Persisting
     # happens on PUT /auth/me/preferences — reading never writes.
-    mode = language
-    if mode not in ("auto", "bn", "en"):
-        mode = None
+    mode = language if language in ("auto", "bn", "en") else None
     if mode is None:
-        import models
-        owner = db.query(models.Owner).filter(
-            models.Owner.user_id == owner_id).first()
-        mode = (getattr(owner, "assistant_language", None)
-                if owner else None) or "auto"
-    force_bn = mode == "bn"
+        mode = db.query(models.Owner.assistant_language).filter(
+            models.Owner.user_id == owner_id).scalar() or "auto"
+    detected = llm.detect_language(user_message or "")
+    # Fixed lines and templates answer in the language of the exchange.
+    reply_bn = mode == "bn" or (mode == "auto" and detected == "bn")
 
     # Telemetry: observational only — the eval harness and latency/cost
     # metrics read this; the frontend ignores unknown envelope keys.
@@ -923,6 +982,7 @@ def handle_message(db, owner_id: int, user_message: str,
         "rounds_used": 0,
         "narration_retried": False,
         "specificity_retried": False,  # vague-answer corrective fired
+        "attribution_retried": False,  # right number, wrong owner
         "echo_detected": False,        # example-echo shipped as the answer
         "grounded_first_pass": None,   # first final: checker verdict
         "refused": False,
@@ -930,63 +990,122 @@ def handle_message(db, owner_id: int, user_message: str,
         "tool_errors": [],             # [{tool, error}]
         "context_bytes": [],           # per-round prompt size (cost proxy)
         "fallback_reason": None,       # decision_error | cap_exhausted |
-                                       # narration_double_fail | no_reply
-        "auto_fetch": False,           # loop fetched the data itself
+                                       # time_budget | narration_double_fail
+        "prefetched": False,           # data fetched before the first round
+        "auto_fetch": False,           # loop fetched the data as a rescue
         "rate_limit_waited": False,    # slept out a short 429 and retried
         "language_mode": mode,         # auto | bn | en (plan §1)
-        "detected_language": None,     # bn | en — what the owner wrote
+        "detected_language": detected,  # bn | en — what the owner wrote
     }
 
-    # Persist the user turn FIRST (audit + window projection).
+    history = _window_projection(db, owner_id)
+    previous = next((h["message"] for h in reversed(history)
+                     if h["role"] == "user"), "")
+    # Persist the user turn before any LLM work (audit + cap).
     persist_turn(db, owner_id, "user", user_message)
 
-    # `tool_results` starts as an explicit empty cue (not an omitted
-    # key): a 3B model treats an absent key as "nothing to do" and
-    # answers from memory. With `tool_results: []` in front of it, the
-    # few-shot examples in CHAT_SYSTEM_PROMPT route it to a tool call.
-    # Classify the question's data domain ONCE per turn (relevance
-    # gating + wrong-domain rescue use it; see _question_domain).
-    domain = _question_domain(db, owner_id, user_message)
-    detected = llm.detect_language(user_message or "")
-    telemetry["detected_language"] = detected
+    # Work out what the question is about ONCE per turn; routing, the
+    # rescue path and the gates all use the same reading.
+    turn = _Turn(db, owner_id, user_message or "", previous)
+    domain = turn.domain
+
+    accumulated = []   # successful tool payloads (grounding + audit)
+    executed = []      # [{tool, args}] for persistence + audit
+    observations = []  # per-round results/errors fed back to the model
+
+    def finish(reply: str, refused: bool = False) -> dict:
+        # Western digits everywhere (plan §3/§8): transliterate Bengali
+        # numerals BEFORE the invariant below, so shipped numbers are
+        # checker-verified for real.
+        reply = _normalize_bn_numerals(reply)
+        if reply_bn:
+            reply = _bn_fallback_swap(reply)
+        # Whatever leaves this function must be checker-clean or a fixed
+        # number-free line. A False here means a code path regressed into
+        # shipping raw model text (eval_assistant.py treats it as fatal).
+        if refused or reply in _CANNED:
+            telemetry["shipped_grounded"] = not insights._numbers_in(reply)  # noqa: SLF001
+        else:
+            telemetry["shipped_grounded"] = _gates_pass(
+                reply, accumulated, domain)
+        telemetry["refused"] = refused
+        persist_turn(db, owner_id, "assistant", reply,
+                     tool_calls=executed or None)
+        return {"message": reply, "tool_calls": executed, "meta": telemetry}
+
+    # Questions whose answer is fixed need no model at all: an instant
+    # honest reply instead of several rounds that end in the same line.
+    if _PREDICTION_RE.search(user_message or ""):
+        telemetry["fallback_reason"] = "prediction_redirect"
+        return finish(PREDICTION_REDIRECT, refused=True)
+    if questions.is_about_customers(user_message):
+        telemetry["fallback_reason"] = "customer_redirect"
+        return finish(CUSTOMER_REDIRECT, refused=True)
+
     context = {
-        "today": date.today().isoformat(),
-        "conversation": _window_projection(db, owner_id),
+        "today": turn.today.isoformat(),
+        "weekday": turn.today.strftime("%A"),
+        "conversation": history + [{
+            "role": "user", "message": user_message, "tool_names": []}],
+        "question": user_message,
+        # An explicit empty list, not a missing key: small models treat an
+        # absent key as "nothing to do" and answer from memory.
         "tool_results": [],
-        # Prompt-side language directive (plan §2): the system prompt's
-        # LANGUAGE rule reads this — 'bn' forces Bangla prose even on
-        # English questions; 'auto' mirrors the message language.
+        # The system prompt's LANGUAGE rule reads these two (plan §2).
         "force_language": mode,
         "message_language": detected,
     }
     tools_summary = _tools_summary()
 
-    accumulated = []   # successful tool payloads (grounding + audit)
-    executed = []      # [{tool, args}] for persistence + audit
-    observations = []  # per-round results/errors fed back to the model
+    def fetch(tool: str, args: dict) -> bool:
+        return _fetch(db, owner_id, tool, args, executed=executed,
+                      observations=observations, accumulated=accumulated,
+                      telemetry=telemetry, context=context)
+
+    def fetch_plan() -> bool:
+        """Fetch what the question needs; True when its main data landed."""
+        landed = [fetch(tool, args) for tool, args in
+                  _plan_fetches(turn, domain) if not already(tool, args)]
+        return bool(landed and landed[0])
+
+    def already(tool: str, args: dict) -> bool:
+        return any(r["tool"] == tool and r["args"] == args for r in accumulated)
+
+    def correct(error: str) -> None:
+        observations.append({"error": error})
+        context["tool_results"] = observations
+
+    if PREFETCH and domain is not None:
+        telemetry["prefetched"] = fetch_plan()
+
     reply = None
     refused = False
     narration_retried = False
+    deadline = llm.new_deadline(TURN_BUDGETS * llm.budget_seconds())
 
     for _round in range(TOOL_CALL_CAP):
+        if _round and time.monotonic() >= deadline:
+            reply = FALLBACK_MESSAGE
+            telemetry["fallback_reason"] = "time_budget"
+            break
+        last_round = _round >= TOOL_CALL_CAP - 1
         telemetry["rounds_used"] = _round + 1
         telemetry["context_bytes"].append(
             len(llm.dumps(context)) + len(tools_summary))
+        # Give the database connection back while the model thinks.
+        db.commit()
         try:
             decision = llm.chat_decide(
                 context, tools_summary,
-                allowed_tools=sorted(tools.REGISTRY))
+                allowed_tools=sorted(tools.REGISTRY), deadline=deadline)
         except llm.ChatDecisionError as exc:
             # 429 smoothing: quota exhaustion carries Google's own retry
             # hint. A short window is slept out and the round retried
             # ONCE — the owner's click survives instead of degrading to
-            # "try rephrasing". Longer windows degrade immediately
-            # (holding the request hostage for a minute is worse UX than
-            # an honest retry-now card), and local providers are never
-            # rate-limited so their errors carry no hint.
+            # "try rephrasing". Longer windows degrade immediately.
             wait_s = getattr(exc, "rate_limit_wait_s", None)
-            if (wait_s is not None and not telemetry.get("rate_limit_waited")
-                    and _round < TOOL_CALL_CAP - 1
+            if (wait_s is not None and not telemetry["rate_limit_waited"]
+                    and not last_round
                     and 0 < wait_s <= llm.RATE_LIMIT_MAX_WAIT_S):
                 telemetry["rate_limit_waited"] = True
                 print(f"[assistant] rate-limited — waiting {wait_s:.0f}s "
@@ -1002,67 +1121,37 @@ def handle_message(db, owner_id: int, user_message: str,
         action = decision.get("action")
 
         if action == "refuse":
-            # Refuse AFTER this turn already fetched data is a 3B-model
-            # misfire (it just decided the question needed data): earn
-            # one corrective retry, same economics as a bad narration.
-            # A second one is untrustworthy text (observed: the model
-            # echoes the corrective error verbatim) — fixed line, and
-            # NOT a clean refusal for telemetry.
-            if accumulated and not narration_retried \
-                    and _round < TOOL_CALL_CAP - 1:
-                narration_retried = True
-                telemetry["narration_retried"] = True
-                print("[assistant] refuse after fetching data — asking "
-                      "the model to answer with the results instead")
-                observations.append({
-                    "error": ("You already fetched data for this "
-                              "question. Refusing now is wrong: answer "
-                              "with ONLY the numbers in tool_results.")
-                })
-                context["tool_results"] = observations
-                continue
+            # Refusing although the data is here is a small-model misfire:
+            # one corrective retry, then a fixed line (a second refusal
+            # tends to echo the corrective text verbatim).
             if accumulated:
+                if not narration_retried and not last_round:
+                    narration_retried = True
+                    telemetry["narration_retried"] = True
+                    correct("The data for this question is already in "
+                            "tool_results. Refusing is wrong: answer with "
+                            "ONLY the numbers in tool_results.")
+                    continue
                 reply = REFUSAL_AFTER_DATA_FALLBACK
-                refused = True
-                telemetry["refused"] = True
                 telemetry["grounded_first_pass"] = False
                 telemetry["fallback_reason"] = "refuse_after_data"
+                refused = True
                 break
-            # Refusal on a CLASSIFIED store question is ALWAYS a
-            # misfire (live-found, twice: wrong-tool ValueError -> give
-            # up and refuse; and placeholder-copied args). The loop
-            # knows what data the question needs and the user cannot
-            # rephrase their way out of a data answer: FETCH-FIRST.
-            # EXCEPTION: prediction-shaped asks (English or Bangla —
-            # "আগামী মাসে বিক্রি কত হবে?" classifies as sales via the
-            # বিক্রি hint) never get data: the designed answer is the
-            # redirect, and the post-loop gate enforces it regardless.
-            # Not conditional on "the model already refused once" —
-            # waiting for a refusal wastes a full 30-90s round before
-            # the rescue even starts. Unclassified questions keep the
-            # clean-refusal path (a chatbot that cannot say "I don't
-            # know" is a refuse-bot).
-            if domain in ("employee", "product", "sales") \
-                    and not _PREDICTION_RE.search(user_message or "") \
-                    and not telemetry["auto_fetch"] \
-                    and _round < TOOL_CALL_CAP - 1:
+            # Refusing a CLASSIFIED store question is always a misfire:
+            # the loop knows what data it needs, so fetch and continue.
+            # Unclassified questions keep the clean refusal (a chatbot
+            # that cannot say "I don't know" makes things up).
+            if domain is not None and not telemetry["auto_fetch"] \
+                    and not last_round:
                 narration_retried = True
                 telemetry["narration_retried"] = True
-                auto = _auto_tool_for(db, owner_id, user_message, domain)
-                if auto and _auto_fetch(db, owner_id, auto[0], auto[1],
-                                        executed, observations,
-                                        accumulated, telemetry, context,
-                                        message=user_message):
+                telemetry["auto_fetch"] = True
+                if fetch_plan():
                     continue
-            # Out-of-scope refusal: ship as-is when clean. A number
-            # inside a refusal is ungrounded prose — sanitize to the
-            # fixed text immediately (a retry cannot help: the model
-            # has already decided the question is out of scope), and
-            # do not credit it as a grounded first pass.
-            reply = decision.get("message")
+            reply = decision.get("message") or ""
             refused = True
-            telemetry["refused"] = True
-            polluted = insights._numbers_in(reply or "")  # noqa: SLF001
+            # A number inside a refusal is ungrounded prose.
+            polluted = bool(insights._numbers_in(reply))  # noqa: SLF001
             telemetry["grounded_first_pass"] = not polluted
             if polluted:
                 print("[assistant] refusal contained numbers — "
@@ -1071,290 +1160,148 @@ def handle_message(db, owner_id: int, user_message: str,
             break
 
         if action == "final":
-            reply = decision.get("message")
-            grounded_r = _narration_grounded(reply or "", accumulated)
-            relevant_r = _narration_relevant(reply or "", accumulated,
-                                             domain)
-            specific_r = _narration_specific(reply or "", domain,
-                                             accumulated)
-            grounded = grounded_r and relevant_r and specific_r
+            reply = _normalize_bn_numerals(decision.get("message") or "")
+            grounded = _narration_grounded(reply, accumulated)
+            attributed = _narration_attributed(reply, accumulated)
+            relevant = _narration_relevant(reply, accumulated, domain)
+            specific = _narration_specific(reply, domain, accumulated)
+            passed = grounded and attributed and relevant and specific
             if telemetry["grounded_first_pass"] is None:
-                telemetry["grounded_first_pass"] = grounded
-            if grounded:
+                telemetry["grounded_first_pass"] = passed
+            if passed:
                 break
-            # Narration self-correction (same economics as the tool
-            # ValueError retry, counted against the cap): the model
-            # answered with numbers that no tool result backs — or with
-            # no tool called at all. Feed the failure back once; if it
-            # happens again the post-loop gate replaces the message.
-            if narration_retried or _round >= TOOL_CALL_CAP - 1:
-                # DOUBLE-FAIL RESCUE: a data-flavored question the model
-                # answered twice without fetching. Prompting a 3B model
-                # a third time does not help (live-verified), so the
-                # loop fetches the obvious tool ITSELF and lets the
-                # model narrate real data. Still cap-bounded: this
-                # consumes the round like any other action.
-                if narration_retried and not accumulated \
+            if narration_retried or last_round:
+                # Second failure. If nothing was fetched yet, the loop
+                # fetches the obvious tool itself and lets the model
+                # narrate real data (at most once per turn).
+                if narration_retried and not accumulated and not last_round \
                         and not telemetry["auto_fetch"]:
-                    # At most ONE auto-fetch per turn: if it fails or
-                    # the model still cannot narrate, the honest
-                    # fallback is better than burning every round.
-                    auto = _auto_tool_for(db, owner_id, user_message,
-                                          domain)
-                    if auto:
-                        name, args = auto
-                        if not _auto_fetch(db, owner_id, name, args,
-                                           executed, observations,
-                                           accumulated, telemetry,
-                                           context,
-                                           message=user_message):
-                            break
+                    telemetry["auto_fetch"] = True
+                    if fetch_plan():
                         continue
                 break
             narration_retried = True
             telemetry["narration_retried"] = True
-            # The corrective message must match the failure shape:
-            # fabricated/unbacked numbers, wrong-domain numbers, or a
-            # vague answer that names nobody from the data.
-            if not grounded_r:
-                print("[assistant] narration failed the number check — "
-                      "asking the model to fetch data first")
-                # With data in hand the fix is "quote verbatim" ("call
-                # the tool first" makes the model drop ALL numbers
-                # instead); with no data the fix is to actually fetch.
-                if accumulated:
-                    observations.append({
-                        "error": ("Your reply contained numbers that do not "
-                                  "appear in tool_results (computed or "
-                                  "invented). Rewrite it: quote ONLY numbers "
-                                  "that appear verbatim in tool_results — "
-                                  "never a difference, total or percentage "
-                                  "you calculated yourself.")})
-                elif not insights._numbers_in(reply or ""):
-                    # Number-free reply still failed the gate: a greeting,
-                    # capabilities question or misfired refusal whose text
-                    # tripped the checker (e.g. digits in "top 3"). Telling
-                    # it to "call a tool" here caused a fallback spiral —
-                    # the correct fix is a plain-words rewrite.
-                    observations.append({
-                        "error": ("Your reply looked like data talk but you "
-                                  "fetched no data. This question needs no "
-                                  "tool: reply in plain conversational words "
-                                  "with NO digits at all — spell any count "
-                                  "out (\"three\", not \"3\").")
-                    })
-                    reply = None
-                    continue
-                else:
-                    observations.append({
-                        "error": ("Your reply contained numbers but you "
-                                  "called no tool this turn. Call the right "
-                                  "tool first, then answer using ONLY numbers "
-                                  "from its result.")
-                    })
-            elif not relevant_r:
-                print("[assistant] wrong-domain numbers — asking the "
-                      "model to answer from the question's own data")
-                observations.append({
-                    "error": ("Your reply used numbers from a tool that does "
-                              "not answer this question. Rewrite it using "
-                              "ONLY data from the tool matching the "
-                              "question's subject, quoting those numbers "
-                              "verbatim.")
-                })
-            else:  # not specific_r: clean prose, but nobody named
-                telemetry["specificity_retried"] = True
-                print("[assistant] answer names nobody from the data — "
-                      "asking for a specific, named answer")
-                observations.append({
-                    "error": ("Your reply is too vague to act on: it names no "
-                              "employee or product from tool_results. Commit "
-                              "to specifics — name the actual people or "
-                              "products involved, quote their numbers exactly "
-                              "as they appear in tool_results, and advise on "
-                              "them.")
-                })
-            context["tool_results"] = observations
             reply = None
+            # The corrective message must match the failure, or the model
+            # "fixes" the wrong thing.
+            if not grounded and accumulated:
+                correct("Your reply contained numbers that do not appear in "
+                        "tool_results (computed or invented). Rewrite it: "
+                        "quote ONLY numbers that appear verbatim in "
+                        "tool_results — never a difference, total or "
+                        "percentage you calculated yourself.")
+            elif not grounded and not _plan_fetches(turn, domain):
+                # Small talk that tripped over a digit ("top 3 products").
+                # "Call a tool" would send it chasing data nobody wanted.
+                correct("This question needs no data. Reply in plain "
+                        "conversational words with NO digits at all — spell "
+                        "any count out (\"three\", not \"3\").")
+            elif not grounded:
+                correct("Your reply contained numbers but you called no tool "
+                        "this turn. Call the right tool first, then answer "
+                        "using ONLY numbers from its result.")
+            elif not attributed:
+                telemetry["attribution_retried"] = True
+                correct("Your reply attached a number or a ranking to the "
+                        "WRONG person or product. Check every name against "
+                        "its own row in tool_results and rewrite: each number "
+                        "must come from the row of the name it is next to, "
+                        "and only the highest row leads.")
+            elif not relevant:
+                correct("Your reply used numbers from a tool that does not "
+                        "answer this question. Rewrite it using ONLY data "
+                        "from the tool matching the question's subject, "
+                        "quoting those numbers verbatim.")
+            else:
+                telemetry["specificity_retried"] = True
+                correct("Your reply is too vague to act on: it names no "
+                        "employee, product or figure from tool_results. Name "
+                        "the actual people or products, quote their numbers "
+                        "exactly as they appear, and advise on them.")
             continue
 
         # action == "tool"
         name = decision["tool"]
-        args = _sanitize_tool_args(db, owner_id, name,
-                                   decision.get("args") or {},
-                                   user_message)
-        executed.append({"tool": name, "args": args})
-        try:
-            payload = tools.execute(db, owner_id, name, args)
-        except ValueError as exc:
-            # Self-correction: the error text IS the observation; the
-            # roundtrip is counted against the cap like any other round.
-            observations.append({"tool": name, "error": str(exc)})
-            telemetry["tool_errors"].append(
-                {"tool": name, "error": str(exc)})
-            context["tool_results"] = observations
+        args = _sanitize_tool_args(
+            turn, name, decision.get("args") or {}, history,
+            calls_made=sum(1 for c in executed if c["tool"] == name))
+        if already(name, args):
+            # Asking again for data it already has. Say so instead of
+            # paying for the query and for a longer prompt.
+            correct(f"You already have the {name} result for these arguments "
+                    "in tool_results. Answer now with action \"final\".")
             continue
-
-        accumulated.append({"tool": name, "data": payload})
-        telemetry["tool_calls_ok"] += 1
-        observations.append({"tool": name, "result": payload})
-        context["tool_results"] = observations
+        fetch(name, args)
     else:
         # Loop cap exhausted without a final answer (doc §3.4).
         reply = FALLBACK_MESSAGE
         telemetry["fallback_reason"] = "cap_exhausted"
 
-    # ---- narration gate: numbers in prose must trace to tool data ----
-    # Text-only product: the reply IS the deliverable, so an ungrounded
-    # reply degrades to an honest fallback that points at the charts
-    # instead of shipping a wrong number.
+    # ---- narration gate: only checked text leaves this function ----
+    reply = reply or ""
+    echoed = bool(_ECHO_PHRASE_RE.search(reply))
 
-    def _rescue_fetch(domain_):
-        """Fetch the question's own data post-loop and let the
-        deterministic synthesizer answer from the payload. Returns the
-        synthesized text, or None when nothing usable landed."""
-        auto = _auto_tool_for(db, owner_id, user_message, domain_)
-        if not (auto and _auto_fetch(db, owner_id, auto[0], auto[1],
-                                     executed, observations, accumulated,
-                                     telemetry, context,
-                                     message=user_message)):
-            return None
-        synth = _synth_answer(user_message or "", domain_, accumulated,
-                              force_bn=force_bn)
-        if synth is None:
-            return None
-        telemetry["fallback_reason"] = "synthesized"
-        return synth
+    def synthesize() -> str | None:
+        return _synth_answer(user_message or "", domain, accumulated,
+                             force_bn=reply_bn)
 
-    if _PREDICTION_RE.search(user_message or ""):
-        # Unambiguously prediction-shaped: ALWAYS ship the designed
-        # redirect — even when the turn fetched data and then refused
-        # (live eval: "how much will we sell next month" -> fetch +
-        # refuse-after-data -> a generic apology instead of the
-        # redirect the design promised). q8 behavior.
-        reply = PREDICTION_REDIRECT
-        refused = True
-        telemetry["refused"] = True
-        telemetry["fallback_reason"] = "prediction_redirect"
-    elif refused:
-        # Already sanitized in the loop (numbers -> fixed refusal text).
-        pass
-    elif _WORLD_KNOWLEDGE_RE.search(user_message or "") \
-            and domain is None:
-        # World-knowledge ask (unclassified by store hints): the
-        # deterministic refusal ships — never store totals dressed up
-        # as an answer (live q7).
-        reply = REFUSAL_FALLBACK
-        refused = True
-        telemetry["refused"] = True
-        telemetry["fallback_reason"] = "world_knowledge_redirect"
-    elif _CONVERSATION_ASK_RE.search(user_message or ""):
-        # Live q6: "What do you really know?" -> the model FETCHED data
-        # and grounded real digits into its reply, which the gates then
-        # pass by design. A conversational ask must ship a warm,
-        # number-free reply — the canned co-pilot line IS the designed
-        # answer, whatever the model narrated.
-        if not reply or insights._numbers_in(reply or "") \
-                or _ECHO_PHRASE_RE.search(reply or ""):
-            reply = CONVERSATION_FALLBACK
-            telemetry["fallback_reason"] = "conversation_double_fail"
-    elif domain in ("employee", "product", "sales") and (
-            not accumulated or _ECHO_PHRASE_RE.search(reply or "")):
-        # FETCH-FIRST FLOOR (live turns 38/46): a classified data
-        # question shipped a final/refuse with NO fetch at all — or an
-        # EXAMPLE-ECHO instead of an answer (byte-identical prose on
-        # unrelated questions; no per-question gate can fix echo, only
-        # data in hand). The gates pass vacuously when nothing was
-        # claimed, so this is checked before them: a data question
-        # without data is a failure regardless of how clean the prose
-        # is. Fetch the question's own tool now; if a second fetch
-        # (enrichment) helps the synthesizer, take it.
-        if _ECHO_PHRASE_RE.search(reply or ""):
-            telemetry["echo_detected"] = True
-            print("[assistant] example-echo shipped as the answer — "
-                  "replacing with data")
-        synth = _rescue_fetch(domain)
-        if synth is not None:
-            reply = synth
-        else:
-            # No template fit (or the fetch failed): the honest
-            # fallback ships — never the echoed prose.
-            reply = NARRATION_FALLBACK
-            telemetry["fallback_reason"] = "narration_double_fail"
-    elif not _gates_pass(reply or "", accumulated, domain):
-        # Covers every failure shape: fabricated numbers WITH tool
-        # data, a digits-in-prose chit-chat reply with NO data behind
-        # it, and a vague number-free answer that names nobody from a
-        # classified question's data.
-        # With a right-domain payload in hand, the deterministic
-        # synthesizer is tried FIRST — a plain correct answer built
-        # from the tool result beats an honest apology. With the
-        # WRONG-domain payload (live q9: product question, model
-        # fetched sales totals), fetch the question's own tool first.
-        synth = _synth_answer(user_message or "", domain, accumulated,
-                              force_bn=force_bn)
-        if synth is None and domain in ("employee", "product", "sales") \
-                and not telemetry["auto_fetch"]:
-            synth = _rescue_fetch(domain)
-        if synth is not None:
-            print("[assistant] narration failed — shipping the "
-                  "deterministic synthesis from tool data")
-            reply = synth
-            telemetry["fallback_reason"] = "synthesized"
-        elif _ECHO_PHRASE_RE.search(reply or ""):
-            # Gates already failed; an echo must never survive them.
-            telemetry["echo_detected"] = True
-            reply = NARRATION_FALLBACK if accumulated else CONVERSATION_FALLBACK
-            telemetry["fallback_reason"] = ("narration_double_fail"
-                                            if accumulated
-                                            else "conversation_double_fail")
-        elif accumulated:
-            print("[assistant] narration failed the number check — "
-                  "replacing message with the fallback")
-            reply = NARRATION_FALLBACK
-            telemetry["fallback_reason"] = "narration_double_fail"
-        elif domain is not None:
-            reply = DATA_NO_REPLY_FALLBACK
-            telemetry["fallback_reason"] = "conversation_double_fail"
-        else:
-            # Unclassified turn (greeting, capabilities): the warm
-            # canned co-pilot line is the DESIGNED answer here —
-            # never a sales template (live turn 48: "how are you" ->
-            # "Your store took 0…").
-            reply = CONVERSATION_FALLBACK
-            telemetry["fallback_reason"] = "conversation_double_fail"
-    elif not reply:
-        reply = FALLBACK_MESSAGE
-        telemetry["fallback_reason"] = "no_reply"
-
-    # Western digits everywhere (plan §3/§8): transliterate any Bengali
-    # numerals the model wrote BEFORE the grounding invariant is
-    # computed, so shipped numbers are checker-verified for real.
-    reply = _normalize_bn_numerals(reply)
-
-    # Bangla force mode (plan §3): deterministic fallback lines ship in
-    # Bangla — an English fallback inside a Bangla conversation breaks
-    # trust. Exact-match constant swap; model prose and synthesized
-    # data answers (already language-aware) pass through untouched.
-    if force_bn:
-        reply = _bn_fallback_swap(reply)
-
-    # Shipped-grounding invariant for the eval harness: whatever leaves
-    # this function must be checker-clean or a fixed no-number fallback.
-    # True by construction today; a False here means a code path regressed
-    # into shipping raw model text (eval_assistant.py flags it as the
-    # fatal fabricated_number_leakage metric).
     if refused:
-        telemetry["shipped_grounded"] = not insights._numbers_in(reply or "")  # noqa: SLF001
+        # Already sanitized in the loop — but with the question's data in
+        # hand, a correct template beats "couldn't land on advice".
+        if telemetry["fallback_reason"] == "refuse_after_data" \
+                and domain is not None:
+            synth = synthesize()
+            if synth is not None:
+                telemetry["fallback_reason"] = "synthesized"
+                return finish(synth)
+        return finish(reply, refused=True)
+
+    if domain is None and _WORLD_KNOWLEDGE_RE.search(user_message or ""):
+        # Weather, sports, news: never store totals dressed up as an
+        # answer (live q7).
+        telemetry["fallback_reason"] = "world_knowledge_redirect"
+        return finish(REFUSAL_FALLBACK, refused=True)
+
+    if domain is None and _CONVERSATION_ASK_RE.search(user_message or ""):
+        # Small talk ships a warm number-free reply. Only when the message
+        # asks for nothing else: "Hello, how much did we sell today?" used
+        # to have its correct answer thrown away here.
+        failed = telemetry["fallback_reason"] in ("decision_error", "time_budget")
+        if not failed and (not reply or echoed or insights._numbers_in(reply)):  # noqa: SLF001
+            reply = CONVERSATION_FALLBACK
+            telemetry["fallback_reason"] = "conversation_double_fail"
+        return finish(reply or FALLBACK_MESSAGE)
+
+    if domain is not None and not any(
+            r["tool"] == _TOOL_FOR[domain] for r in accumulated) \
+            and not telemetry["auto_fetch"]:
+        # FETCH-FIRST FLOOR: a data question must never be answered
+        # without its data, however clean the prose looks.
+        telemetry["auto_fetch"] = True
+        fetch_plan()
+        needs_synth = True
     else:
-        telemetry["shipped_grounded"] = _gates_pass(reply or "",
-                                                    accumulated, domain)
+        needs_synth = echoed or not reply \
+            or not _gates_pass(reply, accumulated, domain)
 
-    persist_turn(db, owner_id, "assistant", reply,
-                 tool_calls=executed or None)
+    telemetry["echo_detected"] = echoed
+    if not needs_synth:
+        return finish(reply)
 
-    return {
-        "message": reply,
-        "tool_calls": executed,
-        "meta": telemetry,
-    }
+    synth = synthesize() if (domain is not None or accumulated) else None
+    if synth is not None:
+        print("[assistant] shipping the deterministic answer from tool data")
+        telemetry["fallback_reason"] = "synthesized"
+        return finish(synth)
+    if accumulated:
+        telemetry["fallback_reason"] = "narration_double_fail"
+        return finish(NARRATION_FALLBACK)
+    if domain is not None:
+        telemetry["fallback_reason"] = "conversation_double_fail"
+        return finish(DATA_NO_REPLY_FALLBACK)
+    telemetry["fallback_reason"] = (telemetry["fallback_reason"]
+                                    or "conversation_double_fail")
+    return finish(FALLBACK_MESSAGE if telemetry["fallback_reason"] in (
+        "decision_error", "time_budget", "cap_exhausted")
+        else CONVERSATION_FALLBACK)

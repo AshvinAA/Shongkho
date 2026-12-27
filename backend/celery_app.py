@@ -18,6 +18,8 @@ import os
 
 from celery import Celery
 
+import database  # noqa: F401 - loads backend/.env before the URLs below are read
+
 BROKER_URL = os.getenv("CELERY_BROKER_URL", "redis://localhost:6379/1")
 BACKEND_URL = os.getenv("CELERY_RESULT_BACKEND", "redis://localhost:6379/2")
 

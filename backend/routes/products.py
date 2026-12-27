@@ -147,7 +147,8 @@ def upload_product_photo(
 
     # Delete the previous picture (only files we manage) to save disk.
     if product.photo and product.photo.startswith("/static/product_pics/"):
-        old_path = product.photo.split("?")[0].lstrip("/")
+        old_path = os.path.join(
+            deps.BASE_DIR, product.photo.split("?")[0].lstrip("/"))
         if os.path.isfile(old_path):
             try:
                 os.remove(old_path)

@@ -19,10 +19,12 @@ run ids. Production (TiDB/MySQL) gets the same logic with plain
 SELECT ... FOR UPDATE if you later want hard mutual exclusion.
 """
 import threading
-from datetime import date, datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 
+import clock
 import models
-from analytics import aggregators, insights, timeutils
+from analytics import aggregators, insights, llm, store, timeutils
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -113,17 +115,6 @@ def get_run(db: Session, run_id: str, owner_id: int):
 # ---------------------------------------------------------
 # EXECUTION (called by Celery tasks — or directly in tests)
 # ---------------------------------------------------------
-def _store_participants(db: Session, owner_id: int):
-    """Everyone whose sales belong to this store: staff + the owner."""
-    participants = list(
-        db.query(models.Employee).filter(models.Employee.employer_id == owner_id).all()
-    )
-    owner = db.query(models.Owner).filter(models.Owner.user_id == owner_id).first()
-    if owner:
-        participants.append(owner)
-    return participants
-
-
 def _execute_run(db: Session, run, period: str) -> None:
     """
     Run all three aggregations + snapshot writes for one run row.
@@ -131,34 +122,19 @@ def _execute_run(db: Session, run, period: str) -> None:
     Shared by the Celery tasks and by tests that call the pipeline
     synchronously. Raises on failure; callers mark the run FAILED.
     """
-    today = date.today()
-    participants = _store_participants(db, run.owner_id)
-    participant_ids = [p.user_id for p in participants]
+    # Plain values up front: the session is released before the LLM call
+    # and touching `run` afterwards would silently reopen it.
+    run_id, owner_id = run.id, run.owner_id
 
-    # One scoped query for the whole window pair (current + previous).
-    # Pull rows once and aggregate in Python — DB-agnostic (SQLite tests
-    # fine) and fast at POS scale.
-    window_start = timeutils.period_bounds(today, period)[2]  # previous_start
-    sales = (
-        db.query(models.Sale)
-        .filter(
-            models.Sale.date >= window_start.date(),
-            models.Sale.employee_id.in_(participant_ids),
-        )
-        .options()  # explicit: no eager loads needed beyond items below
-        .all()
-    )
+    today = clock.today()
+    participants = store.participants(db, owner_id)
 
-    product_ids = {
-        item.product_id
-        for sale in sales for item in sale.items
-    }
-    product_names = {}
-    if product_ids:
-        rows = db.query(models.Product.product_id, models.Product.product_name).filter(
-            models.Product.product_id.in_(product_ids)
-        ).all()
-        product_names = dict(rows)
+    # Two queries for the whole window pair, however many sales there are
+    # (this used to lazy-load the items of every sale one by one).
+    _cur_start, window_end, window_start, _prev_end = \
+        timeutils.period_bounds(today, period)
+    sales, product_names = store.load_sales(
+        db, participants, window_start, window_end)
 
     # ---- deterministic aggregations (pure functions) ----
     sales_payload = aggregators.aggregate_sales(sales, period, today)
@@ -176,7 +152,7 @@ def _execute_run(db: Session, run, period: str) -> None:
         row.data for row in db.query(models.AnalyticsSnapshot.data)
         .join(models.AnalysisRun, models.AnalysisRun.id == models.AnalyticsSnapshot.run_id)
         .filter(
-            models.AnalyticsSnapshot.owner_id == run.owner_id,
+            models.AnalyticsSnapshot.owner_id == owner_id,
             models.AnalyticsSnapshot.section == "sales",
             models.AnalyticsSnapshot.period_type == period,
             models.AnalysisRun.status == "COMPLETED",
@@ -190,35 +166,17 @@ def _execute_run(db: Session, run, period: str) -> None:
         employees_payload=employees_payload,
         products_payload=products_payload,
     )
-    # The LLM call happens HERE — after aggregations, BEFORE the snapshot
-    # transaction. No DB transaction ever spans the network call; any
-    # failure degrades to a flagged fallback and the run still completes.
-    insights_payload = insights.build_insights(bundle, period)
+    owner_language = (db.query(models.Owner.assistant_language)
+                      .filter(models.Owner.user_id == owner_id)
+                      .scalar())
 
-    # 'bn' companion snapshot (docs/PROTIK_BANGLA_PLAN.md §4): when the
-    # owner's persisted mode is Bangla, one extra LLM call stores the
-    # Bangla commentary alongside the English one so the switch serves
-    # the right cache instantly. Its own SECTION key ('insights_bn')
-    # because analytics_snapshots is UNIQUE(run_id, section,
-    # period_type) — two insights rows per run are impossible. Degrades
-    # silently: Part A never fails the run, and the dashboard's bn
-    # lookup falls back to the English snapshot honestly.
-    owner_language = (db.query(models.Owner)
-                      .filter(models.Owner.user_id == run.owner_id)
-                      .first())
-    owner_language = getattr(owner_language, "assistant_language", None)
-    rows_extra = []
-    if owner_language == "bn":
-        try:
-            bn_payload = insights.build_insights(bundle, period, language="bn")
-            rows_extra = [models.AnalyticsSnapshot(
-                run_id=run.id, owner_id=run.owner_id,
-                section="insights_bn", period_type=period,
-                data=bn_payload, generated_at=datetime.utcnow(),
-            )]
-        except Exception as exc:  # noqa: BLE001 - best-effort companion
-            print(f"[pipeline] bn insights snapshot skipped: {exc}")
-            rows_extra = []
+    # The LLM call happens HERE — after aggregations, BEFORE the snapshot
+    # transaction. commit() hands the connection back to the pool, so a
+    # slow model never pins a database connection; any LLM failure
+    # degrades to a flagged fallback and the run still completes.
+    db.commit()
+    insights_payload, bn_payload = _write_insights(
+        bundle, period, with_bangla=owner_language == "bn")
 
     # ---- snapshot writes: all sections in ONE transaction ----
     # All four payloads are fully computed above; the single tx publishes
@@ -227,32 +185,67 @@ def _execute_run(db: Session, run, period: str) -> None:
     now = datetime.utcnow()
     rows = [
         models.AnalyticsSnapshot(
-            run_id=run.id, owner_id=run.owner_id,
+            run_id=run_id, owner_id=owner_id,
             section="sales", period_type=period,
             data=sales_payload, generated_at=now,
         ),
         models.AnalyticsSnapshot(
-            run_id=run.id, owner_id=run.owner_id,
+            run_id=run_id, owner_id=owner_id,
             section="employees", period_type=period,
             data=employees_payload, generated_at=now,
         ),
         models.AnalyticsSnapshot(
-            run_id=run.id, owner_id=run.owner_id,
+            run_id=run_id, owner_id=owner_id,
             section="products", period_type=period,
             data=products_payload, generated_at=now,
         ),
         models.AnalyticsSnapshot(
-            run_id=run.id, owner_id=run.owner_id,
+            run_id=run_id, owner_id=owner_id,
             section="insights", period_type=period,
             data=insights_payload, generated_at=now,
         ),
     ]
-    db.add_all(rows + (rows_extra if owner_language == "bn" else []))
+    if bn_payload is not None:
+        rows.append(models.AnalyticsSnapshot(
+            run_id=run_id, owner_id=owner_id,
+            section="insights_bn", period_type=period,
+            data=bn_payload, generated_at=now,
+        ))
+    db.add_all(rows)
+    run.status = "COMPLETED"
+    run.completed_at = now
     db.commit()  # all sections visible or none — never mixed stale/fresh
 
-    run.status = "COMPLETED"
-    run.completed_at = datetime.utcnow()
-    db.commit()
+
+def _write_insights(bundle: dict, period: str, *, with_bangla: bool):
+    """
+    (english, bangla | None) commentary for one run.
+
+    Bangla stores get a companion snapshot (docs/PROTIK_BANGLA_PLAN.md
+    §4) under its own section key 'insights_bn', because snapshots are
+    UNIQUE(run_id, section, period_type). It is best-effort: when it
+    fails the dashboard falls back to the English text honestly.
+
+    Hosted models write both at the same time. A local model serves one
+    request at a time, so there the second call would only sit in its
+    queue burning its own time budget.
+    """
+    if not with_bangla:
+        return insights.build_insights(bundle, period), None
+
+    def bangla():
+        try:
+            return insights.build_insights(bundle, period, language="bn")
+        except Exception as exc:  # noqa: BLE001 - best-effort companion
+            print(f"[pipeline] bn insights snapshot skipped: {exc}")
+            return None
+
+    if llm.provider() == "ollama":
+        return insights.build_insights(bundle, period), bangla()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        companion = pool.submit(bangla)
+        english = insights.build_insights(bundle, period)
+        return english, companion.result()
 
 
 def execute_run(db: Session, run_id: str, period: str) -> None:

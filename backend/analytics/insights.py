@@ -24,13 +24,16 @@ as the run executor).
 """
 import math
 import re
-import time
 from datetime import timedelta
 
-from analytics import llm
+from analytics import grounding, llm
 
 # Calendar windows of history fed to the model (docs: K=4).
 HISTORY_K = 4
+
+# The app shows Western digits everywhere; models writing Bangla do not
+# always follow that instruction.
+_BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 
 # Tolerance when matching the 1dp-rounded percentages the DTO stores.
 PCT_TOLERANCE = 0.05
@@ -129,8 +132,11 @@ the team on what's going on.", "basis": "current_dto.sales"}
 5. Every observation carries ONE concrete suggestion or a clear takeaway; \
 when nothing stands out, say the day is steady and tell the owner to \
 keep it up. Name employees/products exactly as the data spells them.
-6. areas_to_watch: describe the RISK in words — NEVER any digit. Say \
-"Karim's sales are slipping" NOT "Karim is down 12%".
+6. The current period may still be running, while the previous one is \
+complete. Do not call a drop a problem when the period is unfinished; say \
+"so far" instead.
+7. areas_to_watch: describe the RISK in words — NEVER any digit. Say \
+"Employee1's sales are slipping" NOT "Employee1 is down 12%".
 """
 
 
@@ -277,9 +283,6 @@ def _rollup(recent_window: list, current_payload: dict) -> dict:
 # Number checking (docs §2.4)
 # ---------------------------------------------------------
 
-_NUM_RE = re.compile(r"-?\d[\d,]*\.?\d*")
-
-
 def _resolve_path(bundle: dict, path: str):
     """Dotted-path lookup into the context bundle; None when unresolvable."""
     node = bundle
@@ -298,26 +301,8 @@ def _resolve_path(bundle: dict, path: str):
 
 
 def _numbers_in(text: str):
-    """Every numeric token in `text`, as floats (commas stripped)."""
-    out = []
-    for m in _NUM_RE.finditer(text or ""):
-        try:
-            out.append(float(m.group().replace(",", "")))
-        except ValueError:  # pragma: no cover - regex guarantees parseable
-            continue
-    return out
-
-
-def _iter_values(node):
-    """Flatten a JSON-ish tree into its numeric leaves."""
-    if isinstance(node, dict):
-        for v in node.values():
-            yield from _iter_values(v)
-    elif isinstance(node, list):
-        for v in node:
-            yield from _iter_values(v)
-    elif isinstance(node, (int, float)) and not isinstance(node, bool):
-        yield node
+    """Every numeric token in `text`, as floats (see grounding.mentions)."""
+    return grounding.numbers_in(text)
 
 
 def _number_grounded(num: float, targets) -> bool:
@@ -351,11 +336,22 @@ def _magnitude_match(num: float, t: float) -> bool:
 # ONLY when the sentence's direction words agree with the value's sign —
 # so a direction-flip claim ("grew" against a decline) still fails.
 _DECLINE_RE = re.compile(
-    r"\b(fell|drop|dropped|decline[ds]?|down|decrease[ds]?|lost|lower|"
-    r"reduced?|reduction|shrank|weaker)\b"
+    r"\b(fell|falls?|falling|fallen|drop(?:s|ped|ping)?|declin(?:e[ds]?|ing)|"
+    r"down|decreas(?:e[ds]?|ing)|lost|losing|lower|reduced?|reduction|shr[aiu]nk|"
+    r"weaker|slipp(?:ed|ing)|slid|sliding|less)\b"
+    r"|কমেছে|কমে|কম\b|পড়েছে|হ্রাস|নিচে"
 )
 _GROWTH_RE = re.compile(
-    r"\b(rose|grew|grown|increase[ds]?|up|climbed|gained|higher|jumped|stronger)\b"
+    r"\b(rose|ris(?:es?|en|ing)|gr[eo]w(?:s|n|ing|th)?|increas(?:e[ds]?|ing)|up|"
+    r"climb(?:s|ed|ing)?|gain(?:s|ed|ing)?|higher|jump(?:s|ed|ing)?|stronger|more)\b"
+    r"|বেড়েছে|বেড়ে|বৃদ্ধি|উপরে"
+)
+# "Keep it up" and "stock up" say nothing about which way sales went.
+_UP_DOWN_IDIOM_RE = re.compile(
+    r"\bkeep(?:ing)?\s+(?:it|this|that|them|things)\s+up\b"
+    r"|\b(?:stock|follow|set|catch|speak|pick|back|check|team|heads|warm|wrap|"
+    r"sum|end|ended|made|make|makes)(?:ing|s)?[\s-]+up\b|\bup\s+(?:to|for|with)\b"
+    r"|\b(?:break|breaks|calm|sit|slow|write|track)\s+down\b"
 )
 
 
@@ -365,7 +361,7 @@ def _direction_agrees(text: str, target: float) -> bool:
     and it matches the target's sign. Both kinds (mixed sentence) or
     neither (bare number) stay strict — the signed value is required.
     """
-    lowered = (text or "").lower()
+    lowered = _UP_DOWN_IDIOM_RE.sub(" ", (text or "").lower())
     declined = bool(_DECLINE_RE.search(lowered))
     grew = bool(_GROWTH_RE.search(lowered))
     if declined and not grew:
@@ -418,34 +414,71 @@ def _check_text(text: str, bundle: dict, basis_path: str) -> bool:
     derivation. basis_path="bundle" allows the whole bundle (used for
     the summary, which may reference several sections at once).
     """
-    numbers = _numbers_in(text)
-    if not numbers:
+    sources = bundle if basis_path == "bundle" else [
+        _resolve_path(bundle, basis_path), bundle.get("current_dto")]
+    claims = grounding.mentions(grounding.strip_non_claims(text, sources))
+    if not claims:
         return True  # qualitative-only — nothing to check
 
     if basis_path == "bundle":
-        targets = [float(v) for v in _iter_values(bundle)]
+        # Cumulative race arrays hold hundreds of running totals: with
+        # them in the pool nearly any number "exists" somewhere.
+        targets = list(grounding.iter_values(bundle, skip=("race_series",)))
     else:
-        basis_val = _resolve_path(bundle, basis_path)
-        if isinstance(basis_val, (int, float)) and not isinstance(basis_val, bool):
-            targets = [float(basis_val)]
-        else:
-            targets = [float(v) for v in _iter_values(basis_val)] if basis_val else []
+        targets = list(grounding.iter_values(
+            _resolve_path(bundle, basis_path), _pct="pct" in (basis_path or "")))
 
     allowed = _derivation_allowance(bundle)
-    for num in numbers:
-        if num in allowed:
+    clause_of = _clause_lookup(text)
+    for claim in claims:
+        if not claim.is_pct and claim.value in allowed:
             continue
-        if _number_grounded(num, targets):
+        # "up 5%" needs a percentage of 5, not 5 orders.
+        pool = [v for v, is_pct in targets if is_pct or not claim.is_pct]
+        if claim.slack and any(
+                abs(abs(claim.value) - abs(v)) <= claim.slack for v in pool):
+            continue
+        near = clause_of(claim.start)
+        if _number_grounded(claim.value, pool):
+            # The magnitude is real; "fell 12.5%" is still false when the
+            # data says +12.5.
+            if claim.is_pct and claim.value > 0 and _contradicts(
+                    near, claim.value, targets):
+                return False
             continue
         # Sign-tolerant magnitude match: |num| == |t| AND the sentence's
         # direction words agree with the target's sign ("fell 4.1%" may
         # stand in for change_pct -4.1; "grew 4.1%" against a decline is
         # still rejected as a direction lie).
-        if any(_magnitude_match(num, t) and _direction_agrees(text, t)
-               for t in targets):
+        if any(_magnitude_match(claim.value, t)
+               and (_direction_agrees(text, t) or _direction_agrees(near, t))
+               for t in pool):
             continue
         return False
     return True
+
+
+def _clause_lookup(text: str):
+    """position -> the comma/sentence-delimited stretch around it."""
+    cuts = [0] + [m.end() for m in re.finditer(
+        r"[;!?।]|,(?!\d)|\.(?!\d)|\b(?:while|but|whereas)\b", text or "")]
+    cuts.append(len(text or ""))
+
+    def lookup(pos: int) -> str:
+        for a, b in zip(cuts, cuts[1:]):
+            if a <= pos < b:
+                return text[a:b]
+        return text
+    return lookup
+
+
+def _contradicts(clause: str, value: float, targets) -> bool:
+    """The clause says 'fell' but every matching change is a rise."""
+    lowered = _UP_DOWN_IDIOM_RE.sub(" ", (clause or "").lower())
+    if not _DECLINE_RE.search(lowered) or _GROWTH_RE.search(lowered):
+        return False
+    hits = [t for t, is_pct in targets if is_pct and _magnitude_match(value, t)]
+    return bool(hits) and all(t > 0 for t in hits)
 
 
 # ---------------------------------------------------------
@@ -590,10 +623,13 @@ def build_insights(bundle: dict, period: str, *, llm_client=None,
 
     prompt = _prompt(bundle, period, language)
     last_reason = "unknown validation failure"
+    # ONE deadline for every validation round of this commentary.
+    deadline = llm.new_deadline()
     try:
         attempts = validation_attempts()
         for attempt in range(attempts):
-            output = llm.generate_json(prompt, OUTPUT_SCHEMA, client=llm_client)
+            output = llm.generate_json(prompt, OUTPUT_SCHEMA, client=llm_client,
+                                       deadline=deadline)
             cleaned, reason = _validate_output(output, bundle)
             if cleaned is not None:
                 cleaned["language"] = language
@@ -753,6 +789,14 @@ def _normalize_basis(bundle: dict, basis: str, text: str = "") -> str | None:
     return None  # unresolvable citation — degrade per the contract
 
 
+def _claims_fit(text: str, bundle: dict) -> bool:
+    """Numbers sit with their real owner, and 'X leads' is true."""
+    dto = bundle.get("current_dto") or {}
+    return (grounding.attribution_ok(text, [dto, bundle.get("rollup")])
+            and grounding.ranking_ok(
+                text, [v for v in dto.values() if isinstance(v, dict)]))
+
+
 def _validate_output(output, bundle):
     """
     Enforce the response contract beyond the JSON schema: shape,
@@ -768,6 +812,7 @@ def _validate_output(output, bundle):
     watch = output.get("areas_to_watch")
     if not isinstance(summary, str) or not summary.strip():
         return None, "missing summary"
+    summary = summary.translate(_BN_DIGITS)
     if not isinstance(observations, list) or not observations:
         return None, "missing observations"
     if not isinstance(watch, list):
@@ -780,6 +825,7 @@ def _validate_output(output, bundle):
         text, basis = obs.get("text"), obs.get("basis")
         if not isinstance(text, str) or not text.strip():
             return None, "empty observation text"
+        text = text.translate(_BN_DIGITS)
         if not isinstance(basis, str) or not basis.strip():
             return None, "empty observation basis"
         # Tolerant citation handling (see _normalize_basis): accepts the
@@ -794,6 +840,9 @@ def _validate_output(output, bundle):
             return None, f"observation basis does not resolve: {obs.get('basis')!r}"
         if not _check_text(text, bundle, basis):
             return None, f"ungrounded number in observation: {text!r}"
+        if not _claims_fit(text, bundle):
+            return None, ("a number or ranking is attached to the wrong "
+                          f"person or product in observation: {text!r}")
         cleaned_obs.append({"text": text.strip(), "basis": basis})
 
     # Summary may reference several sections — checked against the
@@ -801,6 +850,9 @@ def _validate_output(output, bundle):
     # logs show WHICH number the model fabricated.
     if not _check_text(summary, bundle, "bundle"):
         return None, f"ungrounded number in summary: {summary!r}"
+    if not _claims_fit(summary, bundle):
+        return None, ("a number or ranking is attached to the wrong person "
+                      f"or product in summary: {summary!r}")
 
     cleaned_watch = []
     dropped_watch = 0

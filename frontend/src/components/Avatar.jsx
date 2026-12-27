@@ -32,7 +32,7 @@ export default function Avatar({ user, product, size = 'md', className = '' }) {
   if (photo) {
     return (
       <span className={classes} title={name}>
-        <img src={photo} alt={name} className="avatar-img" />
+        <img src={photo} alt={name} className="avatar-img" loading="lazy" decoding="async" />
       </span>
     )
   }

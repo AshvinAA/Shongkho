@@ -528,7 +528,10 @@ class TestExecutorSelection:
         real_import = builtins.__import__
 
         def fake_import(name, *args, **kwargs):
-            if name == "analytics.tasks":
+            # "from analytics import tasks" imports "analytics" with a
+            # fromlist; checking the dotted name alone matched nothing.
+            fromlist = args[2] if len(args) > 2 else kwargs.get("fromlist")
+            if name == "analytics" and "tasks" in (fromlist or ()):
                 raise ImportError("No module named 'celery'")
             return real_import(name, *args, **kwargs)
 

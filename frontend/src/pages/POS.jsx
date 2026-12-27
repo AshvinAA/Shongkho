@@ -38,6 +38,7 @@ export default function POS() {
   const [checkoutBusy, setCheckoutBusy] = useState(false)
   const [error, setError] = useState(null)
   const searchRef = useRef(null)
+  const checkoutBusyRef = useRef(false)
 
   useEffect(() => {
     let cancelled = false
@@ -92,8 +93,7 @@ export default function POS() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cart, customer, checkoutBusy])
+  }) // every render: F9 must charge with the payment method now on screen
 
   // ------------------------------------------------ cart actions
   function addToCart(product, qty = 1) {
@@ -209,6 +209,10 @@ export default function POS() {
       return
     }
 
+    // A ref, not state: a held F9 repeats faster than React re-renders,
+    // and each repeat would be another sale.
+    if (checkoutBusyRef.current) return
+    checkoutBusyRef.current = true
     setCheckoutBusy(true)
     setError(null)
     try {
@@ -218,12 +222,25 @@ export default function POS() {
         items: cart.map((line) => ({ product_id: line.product_id, quantity: line.quantity })),
       }
       const sale = await salesApi.checkout(payload)
-      setReceipt(sale)
+      const names = new Map(cart.map((l) => [l.product_id, l.product_name]))
+      const sold = new Map(cart.map((l) => [l.product_id, l.quantity]))
+      setReceipt({
+        ...sale,
+        items: sale.items?.map((it) => ({ ...it, product_name: names.get(it.product_id) })),
+      })
+      // Take the units off the shelf here too, or the tiles keep offering
+      // stock that was just sold.
+      setProducts((prev) => prev.map((p) => (
+        sold.has(p.product_id)
+          ? { ...p, stock_quantity: Math.max(0, p.stock_quantity - sold.get(p.product_id)) }
+          : p
+      )))
       setCart([])
       clearCustomer()
     } catch (err) {
       setError(err.message)
     } finally {
+      checkoutBusyRef.current = false
       setCheckoutBusy(false)
     }
   }
@@ -260,7 +277,10 @@ export default function POS() {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && filtered.length > 0) addToCart(filtered[0])
+                if (e.key !== 'Enter' || filtered.length === 0) return
+                // A scanned ID beats a name that merely contains the digits.
+                const code = search.trim()
+                addToCart(filtered.find((p) => String(p.product_id) === code) || filtered[0])
               }}
               autoFocus
             />

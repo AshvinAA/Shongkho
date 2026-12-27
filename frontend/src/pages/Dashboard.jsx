@@ -310,6 +310,7 @@ function EmployeeMetrics({ stats }) {
 /** Landing page with summary statistics, tailored per role. */
 export default function Dashboard() {
   const { user } = useAuth()
+  const role = user?.role
   const [stats, setStats] = useState(null)
   const [error, setError] = useState(null)
 
@@ -319,31 +320,36 @@ export default function Dashboard() {
     async function load() {
       setError(null)
       try {
-        const [products, sales] = await Promise.all([
+        // Everything a role needs goes out at once, so the page waits for
+        // the slowest request instead of for their sum.
+        const isOwner = role === 'owner'
+        const isEmployee = role === 'employee'
+        const none = Promise.resolve(null)
+        const [
+          products, daily, monthly, performance,
+          sales, myStore, allTime, myCommission, myWarnings,
+        ] = await Promise.all([
           productsApi.listProducts({ limit: 1000 }),
-          salesApi.listSales({ limit: 200 }),
+          isOwner ? salesApi.getSalesReport('daily') : none,
+          isOwner ? salesApi.getSalesReport('monthly') : none,
+          isOwner ? employeesApi.getPerformance({ limit: 100 }) : none,
+          isEmployee ? salesApi.listSales({ limit: 200 }) : none,
+          isEmployee ? employeesApi.getMyStore().catch(() => null) : none,
+          isEmployee ? employeesApi.getMyAllTimePerformance().catch(() => null) : none,
+          isEmployee ? staffApi.getMyCommission().catch(() => null) : none,
+          isEmployee ? staffApi.getMyWarnings().catch(() => []) : none,
         ])
-        if (!Array.isArray(products) || !Array.isArray(sales)) {
+        if (!Array.isArray(products) || (isEmployee && !Array.isArray(sales))) {
           throw new Error('Unexpected server response while loading the dashboard.')
         }
 
-        const today = todayISO()
-        const todaysSales = sales.filter((s) => String(s.date).slice(0, 10) === today)
         const result = {
-          productCount: products.length,
-          todaysSales,
-          todayRevenue: todaysSales.reduce((sum, s) => sum + (Number(s.total_revenue) || 0), 0),
           lowStock: products
             .filter((p) => p.stock_quantity <= LOW_STOCK_THRESHOLD)
             .sort((a, b) => a.stock_quantity - b.stock_quantity),
         }
 
-        if (user?.role === 'owner') {
-          const [daily, monthly, performance] = await Promise.all([
-            salesApi.getSalesReport('daily'),
-            salesApi.getSalesReport('monthly'),
-            employeesApi.getPerformance({ limit: 100 }),
-          ])
+        if (isOwner) {
           result.daily = daily
           result.monthly = monthly
           result.performance = Array.isArray(performance)
@@ -351,13 +357,11 @@ export default function Dashboard() {
             : []
         }
 
-        if (user?.role === 'employee') {
-          const [myStore, allTime, myCommission, myWarnings] = await Promise.all([
-            employeesApi.getMyStore().catch(() => null),
-            employeesApi.getMyAllTimePerformance().catch(() => null),
-            staffApi.getMyCommission().catch(() => null),
-            staffApi.getMyWarnings().catch(() => []),
-          ])
+        if (isEmployee) {
+          const today = todayISO()
+          result.todaysSales = sales.filter((s) => String(s.date).slice(0, 10) === today)
+          result.todayRevenue = result.todaysSales.reduce(
+            (sum, s) => sum + (Number(s.total_revenue) || 0), 0)
           result.myStore = myStore
           result.allTime = allTime
           result.myCommission = myCommission
@@ -374,7 +378,7 @@ export default function Dashboard() {
     return () => {
       cancelled = true
     }
-  }, [user])
+  }, [role])
 
   if (error) {
     return (

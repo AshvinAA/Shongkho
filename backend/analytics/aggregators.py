@@ -14,7 +14,7 @@ Money is rounded to 2 decimals, percentages to 1. A delta against a
 zero baseline is `None` (JSON null) — "no data to compare" is more
 honest than a fabricated +100%.
 """
-from datetime import datetime
+from datetime import datetime, time
 
 from analytics.timeutils import bucket_key, bucket_series, period_bounds
 
@@ -35,7 +35,7 @@ def _money(value: float) -> float:
 
 def _when(sale) -> datetime:
     """Combine a Sale row's date + time columns into one datetime."""
-    return datetime.combine(sale.date, sale.time)
+    return datetime.combine(sale.date, sale.time or time.min)
 
 
 def _split_windows(sales, period: str, today):

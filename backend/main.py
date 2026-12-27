@@ -12,12 +12,16 @@ Run with:
   uvicorn main:app --reload                      (from the backend/ directory)
   uvicorn main:app --reload --app-dir backend    (from the project root)
 """
+import hashlib
 import os
+import secrets
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.engine import make_url
 from starlette.middleware.sessions import SessionMiddleware
 
 import database
@@ -41,6 +45,48 @@ async def lifespan(app: FastAPI):
     yield
 
 
+def _session_secret() -> str:
+    """
+    The cookie-signing key. A key published in this repository lets anyone
+    forge a login cookie for any account, so an unset or placeholder value
+    is never used as is. The fallback is derived from the database
+    password: secret, and identical on every instance (a random key would
+    log people out whenever a serverless host starts another copy).
+    """
+    key = (os.getenv("SESSION_SECRET_KEY") or "").strip()
+    if key and key not in _PUBLIC_SECRETS:
+        return key
+    print("[startup] WARNING: SESSION_SECRET_KEY is not set (or is a "
+          "placeholder). Set a long random value in the environment.")
+    try:
+        password = make_url(database.get_database_url()).password
+    except Exception:  # noqa: BLE001 - no usable URL: fall through
+        password = None
+    if password:
+        return hashlib.sha256(f"shongkho-session:{password}".encode()).hexdigest()
+    return secrets.token_hex(32)  # local SQLite: logins end on restart
+
+
+_PUBLIC_SECRETS = {
+    "change-me-in-production",
+    "CHANGE-THIS-TO-A-LONG-RANDOM-SECRET-STRING",
+}
+
+
+class CachedStaticFiles(StaticFiles):
+    """
+    Uploaded pictures with a browser cache lifetime. Uploads get a new
+    random filename each time, so a cached picture can never go stale;
+    seeded demo pictures have fixed names, hence a week and not forever.
+    """
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304):
+            response.headers.setdefault("Cache-Control", "public, max-age=604800")
+        return response
+
+
 app = FastAPI(title="Shongkho POS API", version="3.0", lifespan=lifespan)
 
 # ---------------------------------------------------------
@@ -51,8 +97,12 @@ app = FastAPI(title="Shongkho POS API", version="3.0", lifespan=lifespan)
 # ---------------------------------------------------------
 app.add_middleware(
     SessionMiddleware,
-    secret_key=os.getenv("SESSION_SECRET_KEY", "CHANGE-THIS-TO-A-LONG-RANDOM-SECRET-STRING"),
+    secret_key=_session_secret(),
 )
+
+# Product, sales and analytics payloads are repetitive JSON (roughly 10x
+# smaller compressed), which matters most on shop mobile connections.
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 app.add_middleware(
     CORSMiddleware,
@@ -68,7 +118,7 @@ app.add_middleware(
 # ---------------------------------------------------------
 # STATIC MEDIA (uploaded images, resolved from backend/ regardless of cwd)
 # ---------------------------------------------------------
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+app.mount("/static", CachedStaticFiles(directory=STATIC_DIR), name="static")
 
 
 # ---------------------------------------------------------

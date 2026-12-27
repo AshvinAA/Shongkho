@@ -8,10 +8,17 @@ Three kinds of schema live here:
   - *Response — what we send back (from_attributes lets Pydantic read
                straight from SQLAlchemy model objects)
 """
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 from datetime import date, datetime, time
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+import clock
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_validator
+
+# Audit timestamps are stored as naive UTC. Sending them with the zone
+# marker lets the browser convert them to local time correctly.
+UtcDatetime = Annotated[
+    datetime, PlainSerializer(clock.utc_iso, return_type=str, when_used="json")]
+
 
 # ---------------------------------------------------------
 # 1. PRODUCT SCHEMAS
@@ -109,6 +116,8 @@ class CustomerBase(BaseModel):
 
 class CustomerCreate(CustomerBase):
     """Payload for POST /customers (POS quick-add, both roles)."""
+    # Required: it is the unique lookup key and NOT NULL in the database.
+    phone_number: str = Field(min_length=1)
 
 
 class CustomerResponse(CustomerBase):
@@ -341,8 +350,8 @@ class RunStatusResponse(BaseModel):
     run_id: str
     status: str                      # QUEUED | RUNNING | COMPLETED | FAILED
     period: Optional[str] = None     # carried for the poller's convenience
-    started_at: Optional[datetime] = None
-    completed_at: Optional[datetime] = None
+    started_at: Optional[UtcDatetime] = None
+    completed_at: Optional[UtcDatetime] = None
     failure_reason: Optional[str] = None
 
 
@@ -353,7 +362,7 @@ class AnalyticsDashboardResponse(BaseModel):
     run yet are simply absent (the UI shows an empty-state per section).
     """
     period: str
-    generated_at: Optional[datetime] = None
+    generated_at: Optional[UtcDatetime] = None
     sections: Dict[str, Any] = Field(default_factory=dict)
 
 
@@ -372,7 +381,7 @@ class StaffWarningResponse(BaseModel):
     issued_by: int
     issued_by_name: Optional[str] = None
     reason: str
-    created_at: datetime
+    created_at: UtcDatetime
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -403,7 +412,7 @@ class CommissionSettingResponse(BaseModel):
     employee_id: int
     basis: str
     rate: Optional[float] = None
-    updated_at: Optional[datetime] = None
+    updated_at: Optional[UtcDatetime] = None
 
     model_config = ConfigDict(from_attributes=True)
 

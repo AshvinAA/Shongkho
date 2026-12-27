@@ -278,7 +278,10 @@ backend/
   analytics/
     insights.py      # Part A: build_context (history+rollup), build_insights, checker
     llm.py           # thin Gemini wrapper: client, response_schema, budget, retries
-    tools.py         # Part B registry: 3 tools, ValueError contract
+    tools.py         # Part B registry: 4 tools, ValueError contract
+    questions.py     # which period / subject a question is about (EN, BN, Banglish)
+    grounding.py     # fact checks: numbers, attribution, ranking
+    store.py         # shared sales loading (constant number of queries)
     assistant.py     # Part B: agent loop, window projection, envelope assembly
   models.py          # + AssistantMessage
   routes/analytics.py  # + POST /chat, GET /chat/history
@@ -465,6 +468,8 @@ at any depth":
    the gate). Guardrails NEVER shipped an ungrounded number across
    all live eval runs.
 11. **Part B auto-fetch rescue (the 3B ceiling, engineered around).**
+   *Superseded: the data is now fetched before the first model call, for
+   the period named in the question. See chatbot.md §6.3.*
    Live runs showed llama sometimes does not issue the tool call for
    a data question no matter how the corrective retry is worded —
    the loop then double-failed into the honest fallback. Since the

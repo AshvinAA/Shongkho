@@ -200,7 +200,8 @@ class TestBanglaShields:
         ]))
         out = assistant.handle_message(
             db_session, 1, "আগামী মাসে বিক্রি কত হবে?", language="auto")
-        assert out["message"] == assistant.PREDICTION_REDIRECT
+        # 'auto' mirrors the owner: Bangla in, Bangla out (plan §1).
+        assert out["message"] == assistant.PREDICTION_REDIRECT_BN
         assert out["meta"]["fallback_reason"] == "prediction_redirect"
 
     def test_banglish_weather_refuses(self, db_session, monkeypatch):

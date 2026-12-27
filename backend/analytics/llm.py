@@ -138,12 +138,29 @@ class ChatDecisionError(Exception):
         self.rate_limit_wait_s = rate_limit_wait_s
 
 
-def generate_json(prompt: str, schema: dict, *, client=None) -> dict:
+def new_deadline(seconds: float | None = None) -> float:
+    """
+    A monotonic deadline to SHARE across several LLM calls. Without one
+    every call starts its own full budget, so a run that needed two
+    validation rounds could take twice the configured ceiling.
+    """
+    return time.monotonic() + (budget_seconds() if seconds is None else seconds)
+
+
+def _is_fatal(client) -> bool:
+    """Whether retrying cannot help (bad key, unknown model, bad request)."""
+    return bool(getattr(client, "fatal", False))
+
+
+def generate_json(prompt: str, schema: dict, *, client=None,
+                  deadline: float | None = None) -> dict:
     """
     One schema-forced generation round-trip with bounded retries.
 
     `client` is injectable for tests (anything exposing generate_json);
     when None a real client is built lazily from LLM_PROVIDER.
+    `deadline` (see new_deadline) is shared by callers making several
+    calls; None gives this call its own budget.
 
     Returns the validated Python dict. Raises:
       LlmUnavailable  — provider not configured
@@ -153,7 +170,8 @@ def generate_json(prompt: str, schema: dict, *, client=None) -> dict:
     if client is None:
         client = _make_client()
 
-    deadline = time.monotonic() + budget_seconds()
+    if deadline is None:
+        deadline = new_deadline()
     last_error = None
     attempt_cap = getattr(client, "attempt_timeout_cap", GEMINI_ATTEMPT_TIMEOUT_CAP_S)
     min_attempt = getattr(client, "min_attempt_timeout", GEMINI_MIN_ATTEMPT_S)
@@ -166,10 +184,10 @@ def generate_json(prompt: str, schema: dict, *, client=None) -> dict:
 
     for attempt in range(max_attempts):
         remaining = deadline - time.monotonic()
-        if remaining < min(min_attempt, 0.5 if min_attempt <= 0.5 else min_attempt):
+        if remaining < min_attempt:
             break  # too little budget left for a server-legal attempt
         raw = client.generate_json(
-            SYSTEM_PROMPT + "\n\n" + prompt, schema,
+            prompt, schema,  # the client adds SYSTEM_PROMPT itself
             timeout_s=min(remaining, attempt_cap),
         )
         if raw is not None:
@@ -178,6 +196,8 @@ def generate_json(prompt: str, schema: dict, *, client=None) -> dict:
         # generic wording; injectable fakes may not set last_error.
         detail = getattr(client, "last_error", None)
         last_error = detail or "model returned unparseable output"
+        if _is_fatal(client):
+            break
 
         # Rate-limit (429): the client may expose Google's retry hint.
         # Short waits are slept through (the retry then usually
@@ -195,7 +215,7 @@ def generate_json(prompt: str, schema: dict, *, client=None) -> dict:
         # Other fast failures (e.g. a 503 burst): back off progressively
         # (1s, 2s, ...) so retries spread across the budget — never past
         # the deadline, never after the final attempt.
-        if attempt < MAX_ATTEMPTS - 1:
+        if attempt < max_attempts - 1:
             remaining = deadline - time.monotonic()
             time.sleep(min(2 ** attempt, max(0.0, remaining / 2)))
 
@@ -227,6 +247,7 @@ class _GeminiClient:
         self._model = model_name()
         self.last_error = None    # human-readable reason for the last failed attempt
         self.retry_after_s = None  # Google's 429 retry hint, when present
+        self.fatal = False        # True when a retry cannot succeed
 
     def generate_json(self, prompt: str, schema: dict, *, timeout_s: float,
                       system: str = None, temperature: float = 0.1):
@@ -243,6 +264,7 @@ class _GeminiClient:
         """
         self.last_error = None
         self.retry_after_s = None
+        self.fatal = False
 
         body = json.dumps({
             "systemInstruction": {"parts": [{"text": system or SYSTEM_PROMPT}]},
@@ -286,6 +308,7 @@ class _GeminiClient:
                     "(limits vary per model, e.g. flash-lite 15/min)." + wait
                 )
             else:
+                self.fatal = exc.code in (400, 401, 403, 404)
                 self.last_error = f"HTTP {exc.code}: {_google_message(detail) or exc.reason}"
             return None
         except Exception as exc:  # noqa: BLE001 - any transport error = retry
@@ -298,10 +321,14 @@ class _GeminiClient:
             self.last_error = "empty model response"
             return None
         try:
-            return json.loads(text)
+            parsed = json.loads(text)
         except json.JSONDecodeError:
             self.last_error = "response was not valid JSON"
             return None
+        if not isinstance(parsed, dict):
+            self.last_error = "response was not a JSON object"
+            return None
+        return parsed
 
 
 # ---------------------------------------------------------
@@ -328,10 +355,12 @@ class _OllamaClient:
         self._model = model
         self.last_error = None
         self.retry_after_s = None  # never set locally; kept for symmetry
+        self.fatal = False
 
     def generate_json(self, prompt: str, schema: dict, *, timeout_s: float,
                       system: str = None, temperature: float = 0.1):
         self.last_error = None
+        self.fatal = False
 
         body = json.dumps({
             "model": self._model,
@@ -369,6 +398,7 @@ class _OllamaClient:
             except Exception:  # noqa: BLE001
                 pass
             print(f"[llm] ollama attempt failed: HTTP {exc.code} {detail}")
+            self.fatal = exc.code in (400, 404)
             self.last_error = (
                 f"Ollama HTTP {exc.code}: {detail or exc.reason}"
                 + (f" — run `ollama pull {self._model}`" if exc.code == 404 else "")
@@ -459,7 +489,8 @@ a steady-state suggestion instead of manufacturing drama.
 LANGUAGE (docs/PROTIK_BANGLA_PLAN.md §2): the context carries \
 "force_language": "auto" | "bn" | "en". When it is "bn", ALWAYS \
 write your reply (message text) in Bangla script (বাংলা), even if \
-the owner asked in English. Otherwise reply in the SAME language the \
+the owner asked in English. When it is "en", ALWAYS reply in English. \
+When it is "auto", reply in the SAME language the \
 owner wrote in — Bangla script, Banglish (romanized Bangla), or \
 English. NEVER translate the owner's own words back; quote names and \
 numbers EXACTLY as the data spells them (Western digits 1234 always — \
@@ -486,8 +517,11 @@ first) and being specific about who it concerns are not in tension — \
 do both in the same answer. Advice that commits to nobody is not \
 advice, even when the caution behind it is right.
 
-Each turn you receive a JSON context: the conversation so far, the \
-tool list, and "tool_results" — the data fetched SO FAR THIS TURN. \
+Each turn you receive a JSON context: today's date and weekday, the \
+conversation so far, the current "question", the tool list, and \
+"tool_results" — the data fetched SO FAR THIS TURN. The app usually \
+fetches the right data before asking you: when tool_results already \
+covers the question, answer from it straight away. \
 You MUST answer with exactly one JSON object. Ask these questions IN \
 ORDER and act on the FIRST that matches:
 
@@ -513,7 +547,10 @@ ORDER and act on the FIRST that matches:
         the tool. "Most sold", "best seller", "top product" are \
         get_top_products questions. Questions about who to keep, \
         promote, warn or let go are get_employee_performance \
-        questions — fetch before saying anything about any person.
+        questions — fetch before saying anything about any person. \
+        "Worst", "slowest" or "not selling" products need \
+        "order": "bottom". What is on the shelf, running low or needs \
+        restocking is get_stock_levels — units SOLD are never stock.
       → got the numbers? {"action": "final", "message": "..."} — \
         the ANSWER / WHY / HOW / ALTERNATIVE shape. Name products \
         and employees exactly as the results spell them.
@@ -524,10 +561,25 @@ ORDER and act on the FIRST that matches:
       sentence. NEVER for store questions or questions about you.
 
 Tool notes: get_sales_metrics returns DAILY TOTALS (revenue, profit, \
-orders — dates are days, not products); get_top_products returns \
-PRODUCTS; get_employee_performance returns EMPLOYEES. Refuse is \
-legal only when tool_results is empty: if data arrived this turn, \
-ANSWER with it — never refuse after fetching.
+orders — dates are days, not products), "average_order_value" and \
+"previous_period" (the comparable period before it, with change_pct \
+once the period is over); get_top_products returns PRODUCTS SOLD; \
+get_employee_performance returns EMPLOYEES, and its "no_sales" lists \
+staff who sold nothing (they may have been off work: say so, do not \
+assume laziness); get_stock_levels returns units ON THE SHELF now. \
+"still_in_progress": true means the period is not over: say "so far" \
+and never call it a drop against a finished period. If the data does \
+not contain what was asked, say exactly that. Refuse is legal only \
+when tool_results is empty: if data arrived this turn, ANSWER with \
+it — never refuse after fetching.
+
+FACT RULES — a wrong fact costs the owner money:
+  - Each number belongs to the row it came from. Before writing a \
+number next to a name, check it is in THAT name's row.
+  - Only the highest row "leads" and only the lowest "trails".
+  - Never state a reason as fact (weather, attitude, competitors): the \
+data shows what happened, not why. Offer it as something to check.
+  - Say which period the numbers cover, using the owner's words.
 
 EXAMPLES — copy the routing, never the content:
 
@@ -587,34 +639,29 @@ RIGHT: {"action": "tool", "tool": "get_employee_performance", \
 "args": {"start": "<week ago>", "end": "<today>"}}
 
 User: I want to fire an employee — which one should I fire?
-(tool returned employees: [{name: "Rahim", revenue: 2400, orders: 18}, \
-{name: "Karim", revenue: 640, orders: 5}])
+(tool returned employees: [{name: "EMP_A", revenue: 2400, orders: 18}, \
+{name: "EMP_B", revenue: 640, orders: 5}])
 WRONG: {"action": "final", "message": "Look at the gap in your data \
 before deciding anyone's job: your trailing seller is far behind the \
 leader today."}   <- real numbers, but nobody named. Committing to \
 caution without committing to a name is not advice.
-RIGHT: a final that names Karim specifically against Rahim's actual \
+RIGHT: a final that names EMP_B specifically against EMP_A's actual \
 numbers, still recommends watching the trend before acting, and \
 gives a concrete next step (talk to him, watch the week, warning \
 before exit) — never generic language standing in for a name. \
 Never reuse this wording verbatim; write it fresh for THIS turn's \
 tool_results.
 
-User: How much has Rahim sold today?
-(tool returned Rahim: revenue 1350.0, 3 orders)
-WRONG: {"action": "final", "message": "Rahim sold 1350.0 today, \
+User: How much has EMP_A sold today?
+(tool returned EMP_A: revenue 1350.0, 3 orders)
+WRONG: {"action": "final", "message": "EMP_A sold 1350.0 today, \
 about 450.0 per order."}   <- 450.0 was COMPUTED. Never do this.
-WRONG: {"action": "final", "message": "Rahim sold 1350.0 today \
+WRONG: {"action": "final", "message": "EMP_A sold 1350.0 today \
 across 3 orders."}   <- quotes the numbers correctly but stops \
 there. A number restated with no advice attached is not an answer.
-RIGHT: {"action": "final", "message": "Rahim's having a strong day — \
-1350.0 across 3 orders, a solid clip if that pace holds. Worth \
-seeing what he's doing differently today; if it's a particular \
-product or approach, it might be worth the rest of the team hearing \
-about it. Keep an eye on whether it's a one-day spike or the start \
-of a trend before reading too much into it."}   <- quotes the exact \
-numbers, then commits to a real, specific take. Never reuse this \
-wording into an actual answer; write fresh for THIS turn's data.
+RIGHT: a final that quotes the two real numbers, says "so far today", \
+and commits to one specific suggestion worth acting on. EMP_A and \
+EMP_B are placeholders: never write them in an answer.
 
 Rules: one tool per turn; never restate raw JSON — narrate and advise. \
 On employee or product questions, NAME the actual people or products \
@@ -643,7 +690,8 @@ Output ONLY the JSON object.
 
 
 def chat_decide(context: dict, tools_summary: str, *, client=None,
-                allowed_tools: list[str] | None = None) -> dict:
+                allowed_tools: list[str] | None = None,
+                deadline: float | None = None) -> dict:
     """
     One agent-loop decision round-trip (doc §3.4).
 
@@ -657,6 +705,9 @@ def chat_decide(context: dict, tools_summary: str, *, client=None,
     decoding) then CANNOT emit a hallucinated tool name like
     "get_top_products_fixed_call_...", which the loop would otherwise
     burn counted rounds rejecting.
+
+    `deadline` caps this round by the turn's shared deadline: five rounds
+    used to be allowed a full budget EACH.
 
     Returns the decision dict ({action: final|tool|refuse, ...}).
     Raises ChatDecisionError on transport/format failures so the caller
@@ -672,7 +723,9 @@ def chat_decide(context: dict, tools_summary: str, *, client=None,
         f"for this turn):\n{dumps(context)}"
     )
 
-    deadline = time.monotonic() + budget_seconds()
+    own = new_deadline()
+    deadline = own if deadline is None else min(own, deadline)
+    detail = None
     max_attempts = MAX_ATTEMPTS + (LOCAL_EXTRA_ATTEMPTS
                                    if getattr(client, "is_local", False) else 0)
     for attempt in range(max_attempts):
@@ -706,7 +759,14 @@ def chat_decide(context: dict, tools_summary: str, *, client=None,
             else:
                 client.last_error = f"unknown action {action!r}"
         detail = getattr(client, "last_error", None)
-        if attempt < max_attempts - 1:
+        if _is_fatal(client) or getattr(client, "retry_after_s", None) is not None:
+            # A bad key never recovers; a rate limit is waited out by the
+            # agent loop, which knows Google's hint. Retrying here only
+            # burned more of the quota.
+            break
+        # Back off only for a transport failure. An invalid but delivered
+        # answer means the provider is healthy: ask again right away.
+        if raw is None and attempt < max_attempts - 1:
             time.sleep(min(2 ** attempt, max(0.0, (deadline - time.monotonic()) / 2)))
     raise ChatDecisionError(detail or "no valid decision within budget",
                             rate_limit_wait_s=getattr(client, "retry_after_s", None))
@@ -731,6 +791,8 @@ def detect_language(text: str) -> str:
     if bengali and bengali >= max(2, int(0.15 * len(t))):
         return "bn"
     return "en"
+
+
 _DECISION_SCHEMA = {
     "type": "object",
     "properties": {
@@ -747,6 +809,8 @@ _DECISION_SCHEMA = {
                 "employee_name": {"type": "string"},
                 "metric": {"type": "string"},
                 "limit": {"type": "integer"},
+                "order": {"type": "string"},
+                "product_name": {"type": "string"},
             },
         },
         "message": {"type": "string",
@@ -771,4 +835,5 @@ def _decision_schema_for(allowed_tools: list[str] | None) -> dict:
     props["action"]["enum"] = ["final", "tool", "refuse"]
     props["tool"]["enum"] = sorted(allowed_tools)
     props["args"]["properties"]["metric"]["enum"] = ["revenue", "profit", "units"]
+    props["args"]["properties"]["order"]["enum"] = ["top", "bottom"]
     return schema

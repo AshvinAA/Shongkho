@@ -12,11 +12,14 @@ Transaction discipline:
   matching sale record.
 """
 import bcrypt  # type: ignore
-from datetime import date, timedelta
+from datetime import timedelta
 from fastapi import HTTPException
 from sqlalchemy import func, or_
+from sqlalchemy.orm import joinedload, selectinload
 
+import clock
 import models
+import models_staff
 import schemas
 
 # ---------------------------------------------------------
@@ -55,6 +58,29 @@ def normalize_phone(raw: str) -> str:
     if not digits.isdigit() or not (10 <= len(digits) <= 15):
         return None
     return cleaned
+
+
+def _checked_phone(db, raw: str, user_id: int) -> str:
+    """
+    Normalize a changed phone number and refuse junk or duplicates. The
+    phone is the login key: two accounts sharing one locks somebody out.
+    """
+    phone = normalize_phone(raw)
+    if phone is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Phone number must be 10-15 digits (e.g. 01712345678).",
+        )
+    clash = db.query(models.User).filter(
+        models.User.phone_number == phone,
+        models.User.user_id != user_id,
+    ).first()
+    if clash:
+        raise HTTPException(
+            status_code=400,
+            detail=f"That phone number is already used by {clash.name} (#{clash.user_id}).",
+        )
+    return phone
 
 
 def authenticate_user(db, phone_number: str, password: str):
@@ -192,6 +218,10 @@ def update_employee(db, employee_user_id: int, updates: schemas.EmployeeUpdate):
         raise HTTPException(status_code=404, detail="Employee not found")
 
     data = updates.model_dump(exclude_unset=True)
+    if data.get("phone_number"):
+        data["phone_number"] = _checked_phone(db, data["phone_number"], user.user_id)
+    else:
+        data.pop("phone_number", None)
 
     # Role change is handled first, separately from plain column edits.
     new_role = data.pop("role", None)
@@ -281,6 +311,24 @@ def demote_owner_to_employee(db, owner: models.Owner, position=None, salary=None
     user_id = owner.user_id
     db.expunge(owner)
 
+    # Nothing may keep pointing at the owners row removed below: the staff
+    # move to the new employer (they would lose their store and chat), and
+    # the old store's analytics snapshots go, since they are recomputable.
+    db.query(models.Employee).filter(
+        models.Employee.employer_id == user_id
+    ).update({models.Employee.employer_id: employer.user_id},
+             synchronize_session=False)
+    db.query(models_staff.StaffWarning).filter(
+        models_staff.StaffWarning.issued_by == user_id
+    ).update({models_staff.StaffWarning.issued_by: employer.user_id},
+             synchronize_session=False)
+    db.query(models.AnalyticsSnapshot).filter(
+        models.AnalyticsSnapshot.owner_id == user_id
+    ).delete(synchronize_session=False)
+    db.query(models.AnalysisRun).filter(
+        models.AnalysisRun.owner_id == user_id
+    ).delete(synchronize_session=False)
+
     users_t = models.User.__table__
     db.execute(
         users_t.update()
@@ -322,22 +370,7 @@ def update_profile(db, user_id: int, updates: schemas.ProfileUpdate):
 
     # Phone number: normalize and reject junk / duplicates.
     if data.get("phone_number") is not None:
-        new_phone = normalize_phone(data["phone_number"])
-        if new_phone is None:
-            raise HTTPException(
-                status_code=400,
-                detail="Phone number must be 10-15 digits (e.g. 01712345678).",
-            )
-        clash = db.query(models.User).filter(
-            models.User.phone_number == new_phone,
-            models.User.user_id != user_id,
-        ).first()
-        if clash:
-            raise HTTPException(
-                status_code=400,
-                detail=f"That phone number is already used by {clash.name} (#{clash.user_id}).",
-            )
-        data["phone_number"] = new_phone
+        data["phone_number"] = _checked_phone(db, data["phone_number"], user_id)
 
     for field in ("name", "phone_number", "photo"):
         if field in data and data[field] is not None:
@@ -368,6 +401,24 @@ def delete_employee(db, employee_user_id: int):
         models.Sale.employee_id == employee_user_id
     ).update({models.Sale.employee_id: None})
 
+    # Rows that reference the account and mean nothing without it. TiDB
+    # enforces these foreign keys, so the delete failed for anyone who had
+    # ever chatted, been warned or been given a commission. (Messages of a
+    # deleted sender were already hidden from the chat.)
+    own_messages = [row[0] for row in db.query(models.ChatMessage.message_id).filter(
+        models.ChatMessage.sender_id == employee_user_id)]
+    if own_messages:
+        db.query(models.ChatMessage).filter(
+            models.ChatMessage.reply_to_id.in_(own_messages)
+        ).update({models.ChatMessage.reply_to_id: None}, synchronize_session=False)
+        db.query(models.ChatMessage).filter(
+            models.ChatMessage.sender_id == employee_user_id
+        ).delete(synchronize_session=False)
+    for table in (models_staff.StaffWarning, models_staff.CommissionSetting):
+        db.query(table).filter(
+            table.employee_id == employee_user_id
+        ).delete(synchronize_session=False)
+
     name = user.name
     db.delete(user)
     db.commit()
@@ -378,7 +429,8 @@ def process_login(db, user_credentials: schemas.UserLogin):
     """
     Validate credentials and return the session payload.
 
-    Returns {user_id, role, name}; the ROUTE stores these in the cookie
+    Returns the identity the UI needs at once (photo and Protik language
+    included, or the first screen shows the wrong ones); the ROUTE stores these in the cookie
     session. Raises 401 with one generic message for both wrong-phone
     and wrong-password (prevents account enumeration).
     """
@@ -394,6 +446,9 @@ def process_login(db, user_credentials: schemas.UserLogin):
         "user_id": user.user_id,
         "role": user.user_type,
         "name": user.name,
+        "photo": user.photo,
+        "assistant_language": (user.assistant_language or "auto")
+        if user.user_type == "owner" else None,
     }
 
 
@@ -420,7 +475,9 @@ def create_product(db, product: schemas.ProductCreate):
 
 def get_products(db, skip: int = 0, limit: int = 100):
     """Paged product listing (both roles)."""
-    return db.query(models.Product).offset(skip).limit(limit).all()
+    # Without ORDER BY the database may repeat or skip rows between pages.
+    return db.query(models.Product).order_by(
+        models.Product.product_id).offset(skip).limit(limit).all()
 
 
 def get_product(db, product_id: int):
@@ -460,7 +517,8 @@ def delete_product(db, product_id: int):
     refused (sale_items reference them); set stock to 0 instead.
     """
     product = get_product(db, product_id)
-    if product.sale_items:
+    if db.query(models.SaleItem.product_id).filter(
+            models.SaleItem.product_id == product_id).first():
         raise HTTPException(
             status_code=400,
             detail="Cannot delete a product that has sales recorded. Set stock to 0 instead.",
@@ -476,7 +534,13 @@ def update_stock(db, product_id: int, quantity_change: int):
     Owner-only: adjust stock up/down by a delta (deliveries, breakage,
     stock counts). Never allows stock to go below zero.
     """
-    product = get_product(db, product_id)
+    # Lock the row: a checkout running at the same moment must not have its
+    # deduction overwritten by a figure read before it.
+    product = db.query(models.Product).filter(
+        models.Product.product_id == product_id
+    ).with_for_update().first()
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
     new_quantity = product.stock_quantity + quantity_change
     if new_quantity < 0:
         raise HTTPException(
@@ -495,7 +559,8 @@ def update_stock(db, product_id: int, quantity_change: int):
 
 def get_employees(db, skip: int = 0, limit: int = 100):
     """Owner-only roster. Queries models.Employee so owners are excluded."""
-    return db.query(models.Employee).offset(skip).limit(limit).all()
+    return db.query(models.Employee).order_by(
+        models.Employee.user_id).offset(skip).limit(limit).all()
 
 
 def search_employees(db, search_term: str):
@@ -539,7 +604,8 @@ def create_customer(db, customer: schemas.CustomerCreate):
 
 def get_customers(db, skip: int = 0, limit: int = 100):
     """Paged customer listing."""
-    return db.query(models.Customer).offset(skip).limit(limit).all()
+    return db.query(models.Customer).order_by(
+        models.Customer.customer_id).offset(skip).limit(limit).all()
 
 
 def get_customer_by_phone(db, phone_number: str):
@@ -572,21 +638,27 @@ def get_customer_sales(db, customer_id: int):
 
 def get_customers_with_spend(db, skip: int = 0, limit: int = 100):
     """Customer directory with lifetime spend (owner view)."""
-    customers = get_customers(db, skip=skip, limit=limit)
-    result = []
-    for c in customers:
-        # One aggregate query per customer keeps the code simple; the
-        # dataset is small enough that N+1 is acceptable and readable.
-        total = db.query(func.coalesce(func.sum(models.Sale.total_revenue), 0.0)).filter(
-            models.Sale.customer_id == c.customer_id
-        ).scalar()
-        result.append({
-            "customer_id": c.customer_id,
-            "name": c.name,
-            "phone_number": c.phone_number,
-            "total_spend": float(total),
-        })
-    return result
+    # One query for the page (this was one extra query per customer).
+    rows = (
+        db.query(
+            models.Customer.customer_id, models.Customer.name,
+            models.Customer.phone_number,
+            func.coalesce(func.sum(models.Sale.total_revenue), 0.0).label("spend"),
+        )
+        .outerjoin(models.Sale,
+                   models.Sale.customer_id == models.Customer.customer_id)
+        .group_by(models.Customer.customer_id, models.Customer.name,
+                  models.Customer.phone_number)
+        .order_by(models.Customer.customer_id)
+        .offset(skip).limit(limit)
+        .all()
+    )
+    return [{
+        "customer_id": row.customer_id,
+        "name": row.name,
+        "phone_number": row.phone_number,
+        "total_spend": float(row.spend),
+    } for row in rows]
 
 
 # ---------------------------------------------------------
@@ -639,42 +711,55 @@ def create_sale(db, sale_data: schemas.SaleCreate, current_user: dict = None):
     total_calculated_revenue = 0.0
     total_calculated_profit = 0.0
 
-    # 3. Validate & compute every line BEFORE writing anything.
+    # The same product on two cart lines is one receipt line: sale_items is
+    # keyed by (sale, product), so two rows would fail the whole checkout.
+    quantities = {}
     for item in sale_data.items:
-        # Authoritative product row (404 if the id is bogus).
-        product = db.query(models.Product).filter(
-            models.Product.product_id == item.product_id
-        ).first()
+        quantities[item.product_id] = quantities.get(item.product_id, 0) + item.quantity
+
+    # Load AND LOCK every product in one query. Without the lock two tills
+    # selling the last unit both pass the stock check and one deduction is
+    # lost. The fixed order keeps two carts from deadlocking each other.
+    # (SQLite ignores FOR UPDATE; its writes are serialized anyway.)
+    products = {
+        p.product_id: p for p in db.query(models.Product).filter(
+            models.Product.product_id.in_(quantities)
+        ).order_by(models.Product.product_id).with_for_update()
+    }
+
+    # 3. Validate & compute every line BEFORE writing anything.
+    for product_id, quantity in quantities.items():
+        product = products.get(product_id)
         if not product:
             raise HTTPException(
                 status_code=404,
-                detail=f"Product ID {item.product_id} not found",
+                detail=f"Product ID {product_id} not found",
             )
 
         # STOCK VALIDATION: refuse to oversell.
-        if product.stock_quantity < item.quantity:
+        if product.stock_quantity < quantity:
             raise HTTPException(
                 status_code=400,
                 detail=(
                     f"Not enough stock for '{product.product_name}'. "
-                    f"Available: {product.stock_quantity}, Requested: {item.quantity}"
+                    f"Available: {product.stock_quantity}, Requested: {quantity}"
                 ),
             )
 
         # STOCK DEDUCTION (in-memory for now; persisted by the commit).
-        product.stock_quantity -= item.quantity
+        product.stock_quantity -= quantity
 
         # FINANCIALS using DB prices (never client-sent prices).
-        line_revenue = product.retail_price * item.quantity
+        line_revenue = product.retail_price * quantity
         total_calculated_revenue += line_revenue
 
-        line_profit = (product.retail_price - product.cost_price) * item.quantity
+        line_profit = (product.retail_price - product.cost_price) * quantity
         total_calculated_profit += line_profit
 
         # Bridge row with prices SNAPSHOT at sale time.
         sale_item = models.SaleItem(
             product_id=product.product_id,
-            quantity=item.quantity,
+            quantity=quantity,
             retail_price_at_sale=product.retail_price,
             cost_price_at_sale=product.cost_price,
         )
@@ -717,7 +802,11 @@ def get_sales(db, current_user: dict, skip: int = 0, limit: int = 100):
 
 def get_sale_receipt(db, transaction_id: int):
     """Full receipt data for one transaction (permission checked by the route)."""
-    sale = db.query(models.Sale).filter(
+    sale = db.query(models.Sale).options(
+        joinedload(models.Sale.employee),
+        joinedload(models.Sale.customer),
+        selectinload(models.Sale.items).joinedload(models.SaleItem.product),
+    ).filter(
         models.Sale.transaction_id == transaction_id
     ).first()
     if not sale:
@@ -725,12 +814,9 @@ def get_sale_receipt(db, transaction_id: int):
 
     items = []
     for item in sale.items:
-        product = db.query(models.Product).filter(
-            models.Product.product_id == item.product_id
-        ).first()
         items.append({
             "product_id": item.product_id,
-            "product_name": product.product_name if product else f"Product #{item.product_id}",
+            "product_name": item.product.product_name if item.product else f"Product #{item.product_id}",
             "quantity": item.quantity,
             "unit_price": item.retail_price_at_sale,
             "line_total": item.retail_price_at_sale * item.quantity,
@@ -752,7 +838,7 @@ def get_sale_receipt(db, transaction_id: int):
 
 def get_sales_report(db, period: str):
     """Owner-only: revenue/profit/transaction totals for a period."""
-    today = date.today()
+    today = clock.today()
     periods = {
         "daily": today,
         "weekly": today - timedelta(days=7),
@@ -780,22 +866,28 @@ def get_sales_report(db, period: str):
 
 def get_sales_performance(db, skip: int = 0, limit: int = 100):
     """Owner-only: lifetime revenue/profit per employee."""
-    employees = db.query(models.Employee).offset(skip).limit(limit).all()
-    result = []
-    for emp in employees:
-        totals = db.query(
-            func.count(models.Sale.transaction_id),
-            func.coalesce(func.sum(models.Sale.total_revenue), 0.0),
-            func.coalesce(func.sum(models.Sale.total_profit), 0.0),
-        ).filter(models.Sale.employee_id == emp.user_id).one()
-        result.append({
-            "employee_id": emp.user_id,
-            "employee_name": emp.name,
-            "total_sales": totals[0],
-            "total_revenue": float(totals[1]),
-            "total_profit": float(totals[2]),
-        })
-    return result
+    # One grouped query (this was one extra query per employee).
+    rows = (
+        db.query(
+            models.Employee.user_id, models.Employee.name,
+            func.count(models.Sale.transaction_id).label("orders"),
+            func.coalesce(func.sum(models.Sale.total_revenue), 0.0).label("revenue"),
+            func.coalesce(func.sum(models.Sale.total_profit), 0.0).label("profit"),
+        )
+        .outerjoin(models.Sale,
+                   models.Sale.employee_id == models.Employee.user_id)
+        .group_by(models.Employee.user_id, models.Employee.name)
+        .order_by(models.Employee.user_id)
+        .offset(skip).limit(limit)
+        .all()
+    )
+    return [{
+        "employee_id": row.user_id,
+        "employee_name": row.name,
+        "total_sales": row.orders,
+        "total_revenue": float(row.revenue),
+        "total_profit": float(row.profit),
+    } for row in rows]
 
 
 def get_my_all_time_performance(db, employee_id: int):
@@ -935,25 +1027,34 @@ def get_chat_messages(db, user_id: int, role: str, after_id: int = 0, limit: int
         models.ChatMessage.owner_id == owner.user_id
     )
     if after_id:
-        query = query.filter(models.ChatMessage.message_id > after_id)
-    rows = query.order_by(models.ChatMessage.message_id.desc()).limit(limit).all()
-    rows.reverse()  # oldest -> newest for rendering
+        # Catching up: the OLDEST unread come first. Taking the newest here
+        # would skip the rest for good, as the client continues from the
+        # last id it received.
+        rows = (
+            query.filter(models.ChatMessage.message_id > after_id)
+            .order_by(models.ChatMessage.message_id)
+            .limit(limit)
+            .all()
+        )
+    else:
+        rows = query.order_by(models.ChatMessage.message_id.desc()).limit(limit).all()
+        rows.reverse()  # oldest -> newest for rendering
 
     # Collect senders + reply targets in bulk to avoid N+1 queries.
-    sender_ids = {m.sender_id for m in rows}
     reply_ids = {m.reply_to_id for m in rows if m.reply_to_id}
-
-    senders = {}
-    if sender_ids:
-        for u in db.query(models.User).filter(models.User.user_id.in_(sender_ids)).all():
-            senders[u.user_id] = u
-
     replies = {}
     if reply_ids:
         for r in db.query(models.ChatMessage).filter(
             models.ChatMessage.message_id.in_(reply_ids)
         ).all():
             replies[r.message_id] = r
+
+    # Quoted authors too: they may not have written anything in this batch.
+    sender_ids = {m.sender_id for m in rows} | {r.sender_id for r in replies.values()}
+    senders = {}
+    if sender_ids:
+        for u in db.query(models.User).filter(models.User.user_id.in_(sender_ids)).all():
+            senders[u.user_id] = u
 
     result = []
     for m in rows:
