@@ -113,6 +113,79 @@ class TestQueryCounts:
         assert _count_ddl(db_engine, database._ensure_columns) == 0
 
 
+    def test_session_check_is_one_query(self, client, owner, db_engine):
+        """Every page waits for /auth/me before it can load anything."""
+        seen = []
+        assert _count_queries(db_engine, lambda: seen.append(
+            client.get("/api/v1/auth/me").json())) == 1
+        assert seen[0]["assistant_language"] == "auto"
+
+
+class TestStartup:
+    """A cold start answers nobody until the schema check is done."""
+
+    @staticmethod
+    def _rows():
+        import models_staff  # noqa: F401 - registers its tables
+        for table in models.Base.metadata.sorted_tables:
+            for column in table.columns:
+                yield table.name, "", column.name, 0
+            for index in table.indexes:
+                for pos, column in enumerate(index.columns, 1):
+                    yield table.name, index.name, column.name, pos
+
+    def test_complete_schema_needs_nothing(self):
+        import database
+        assert database._missing_from_schema(self._rows()) == []
+
+    def test_missing_pieces_are_found(self):
+        import database
+        rows = [r for r in self._rows()
+                if (r[0], r[2]) != ("products", "photo")
+                and r[1] != "ix_sales_date_employee"
+                and r[0] != "staff_warnings"]
+        missing = database._missing_from_schema(rows)
+        assert {"products.photo", "ix_sales_date_employee",
+                "staff_warnings.reason"} <= set(missing)
+
+    def test_same_index_under_another_name_counts(self):
+        import database
+        rows = [(t, "other" if i == "ix_sales_date_employee" else i, c, p)
+                for t, i, c, p in self._rows()]
+        assert database._missing_from_schema(reversed(rows)) == []
+
+
+class TestIdleConnections:
+    @pytest.fixture()
+    def pinged(self, tmp_path, monkeypatch):
+        import database
+        from sqlalchemy import create_engine
+        engine = create_engine(f"sqlite:///{tmp_path / 'idle.db'}")
+        database._check_idle_connections(engine)
+        calls = []
+        monkeypatch.setattr(engine.dialect, "do_ping",
+                            lambda conn: calls.append(conn) or len(calls) > 1)
+        yield engine, calls
+        engine.dispose()
+
+    def test_busy_connection_is_not_pinged(self, pinged):
+        engine, calls = pinged
+        for _ in range(3):
+            engine.connect().close()
+        assert calls == []
+
+    def test_dead_idle_connection_is_replaced(self, pinged, monkeypatch):
+        import database
+        engine, calls = pinged
+        with engine.connect() as conn:
+            first = conn.connection.dbapi_connection
+        later = time.time() + database.IDLE_CHECK_SECONDS + 1
+        monkeypatch.setattr(database.time, "time", lambda: later)
+        with engine.connect() as conn:  # the ping reports it dead
+            assert conn.connection.dbapi_connection is not first
+        assert calls == [first]
+
+
 def _count_ddl(engine, fn):
     ddl = []
 

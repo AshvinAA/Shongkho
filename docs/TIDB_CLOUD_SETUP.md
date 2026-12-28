@@ -51,5 +51,7 @@ TIDB_PASSWORD=<password>
   Rotate it in the TiDB Cloud console if it was ever shared.
 - Prefer a least-privilege SQL user for the app over the cluster root
   login.
-- Serverless free-tier connection limits are modest; the engine's
-  `pool_pre_ping` + `pool_recycle=3600` handle idle-connection drops.
+- Serverless free-tier connection limits are modest; the engine keeps up to
+  10 connections, pings one only after 30s idle, and recycles it hourly.
+- Run the backend NEXT TO the database: `vercel.json` pins `sin1` (Singapore).
+  Vercel's default is Washington, D.C., about 230 ms away for every query.

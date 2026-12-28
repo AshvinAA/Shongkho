@@ -14,7 +14,7 @@
 > **Numbers for the shop you run in your head.**
 > A commissioned-based point-of-sale system with an AI advisor, built for small Bangladeshi retail stores.
 
-![Tests](https://img.shields.io/badge/tests-395%20backend%20%C2%B7%2053%20frontend%20passing-2EA043)
+![Tests](https://img.shields.io/badge/tests-401%20backend%20%C2%B7%2053%20frontend%20passing-2EA043)
 ![Version](https://img.shields.io/badge/version-1.0.0-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
@@ -257,7 +257,7 @@ network, no key). The AI layer additionally has live batteries and an eval harne
 (see Protik above).
 
 ```bash
-cd backend && python -m pytest tests/ -q     # 395 tests
+cd backend && python -m pytest tests/ -q     # 401 tests
 cd frontend && npm test                      # 53 tests
 ```
 

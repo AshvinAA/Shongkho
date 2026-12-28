@@ -10,18 +10,32 @@ import PageLoading from './components/PageLoading.jsx'
 
 // Each page is its own chunk: opening the till must not download the
 // charting library that only the Analytics page uses.
-const Login = lazy(() => import('./pages/Login.jsx'))
-const Register = lazy(() => import('./pages/Register.jsx'))
-const Dashboard = lazy(() => import('./pages/Dashboard.jsx'))
-const POS = lazy(() => import('./pages/POS.jsx'))
-const Inventory = lazy(() => import('./pages/Inventory.jsx'))
-const Sales = lazy(() => import('./pages/Sales.jsx'))
-const Customers = lazy(() => import('./pages/Customers.jsx'))
-const Staff = lazy(() => import('./pages/Staff.jsx'))
-const Chat = lazy(() => import('./pages/Chat.jsx'))
-const Profile = lazy(() => import('./pages/Profile.jsx'))
-const Analytics = lazy(() => import('./pages/Analytics.jsx'))
-const Protik = lazy(() => import('./pages/Protik.jsx'))
+const pageCode = {
+  '/login': () => import('./pages/Login.jsx'),
+  '/register': () => import('./pages/Register.jsx'),
+  '/': () => import('./pages/Dashboard.jsx'),
+  '/pos': () => import('./pages/POS.jsx'),
+  '/inventory': () => import('./pages/Inventory.jsx'),
+  '/sales': () => import('./pages/Sales.jsx'),
+  '/customers': () => import('./pages/Customers.jsx'),
+  '/staff': () => import('./pages/Staff.jsx'),
+  '/chat': () => import('./pages/Chat.jsx'),
+  '/profile': () => import('./pages/Profile.jsx'),
+  '/analytics': () => import('./pages/Analytics.jsx'),
+  '/protik': () => import('./pages/Protik.jsx'),
+}
+const Login = lazy(pageCode['/login'])
+const Register = lazy(pageCode['/register'])
+const Dashboard = lazy(pageCode['/'])
+const POS = lazy(pageCode['/pos'])
+const Inventory = lazy(pageCode['/inventory'])
+const Sales = lazy(pageCode['/sales'])
+const Customers = lazy(pageCode['/customers'])
+const Staff = lazy(pageCode['/staff'])
+const Chat = lazy(pageCode['/chat'])
+const Profile = lazy(pageCode['/profile'])
+const Analytics = lazy(pageCode['/analytics'])
+const Protik = lazy(pageCode['/protik'])
 
 import './styles.css'
 import './styles.ui.css'
@@ -40,6 +54,11 @@ window.addEventListener('vite:preloadError', (event) => {
   event.preventDefault()
   window.location.reload()
 })
+
+// Fetch the opened page's code now, while the session check is still on its
+// way, instead of starting the download after it. A failure is not handled
+// here: rendering the page asks again and reports it.
+pageCode[window.location.pathname.replace(/\/+$/, '') || '/']?.().catch(() => {})
 
 const router = createBrowserRouter([
   {

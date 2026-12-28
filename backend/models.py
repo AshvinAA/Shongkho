@@ -83,6 +83,9 @@ class Owner(User):
 
     __mapper_args__ = {
         'polymorphic_identity': 'owner',
+        # Load owner columns together with the user row: /auth/me, which
+        # every page waits for, needs one query instead of two.
+        'polymorphic_load': 'inline',
     }
 
 

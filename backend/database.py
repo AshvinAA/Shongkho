@@ -12,9 +12,10 @@ TESTING NOTE:
   the first request — no production credentials are needed for tests.
 """
 import os
+import time
 
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, event, exc, inspect, text
 from sqlalchemy.orm import sessionmaker
 
 import models
@@ -73,8 +74,8 @@ def get_engine():
     """
     Create (once) and return the SQLAlchemy engine.
 
-    pool_pre_ping / pool_recycle matter for cloud databases (TiDB) where
-    idle connections are dropped silently; they are harmless for SQLite.
+    pool_recycle and the idle check (_check_idle_connections) matter for
+    cloud databases (TiDB), which drop idle connections silently.
 
     MySQL/TiDB URLs get mandatory TLS (TiDB Cloud only accepts secure
     connections, verified against the system CA bundle — certifi when
@@ -84,6 +85,7 @@ def get_engine():
     if _engine is None:
         url = get_database_url()
         connect_args = {}
+        pool_args = {}
         if url.startswith("mysql"):
             ssl_options = {"ssl_verify_cert": True, "ssl_verify_identity": True}
             try:
@@ -93,13 +95,48 @@ def get_engine():
             except ImportError:  # fall back to the system trust store
                 pass
             connect_args = {"charset": "utf8mb4", "ssl": ssl_options}
+            # A page sends up to 6 requests at once. With the default pool
+            # of 5, the extra connection was opened (about 7 round trips
+            # with TLS) and thrown away again on every page.
+            pool_args = {"pool_size": 10}
         _engine = create_engine(
             url,
-            pool_pre_ping=True,
             pool_recycle=3600,
             connect_args=connect_args,
+            **pool_args,
         )
+        _check_idle_connections(_engine)
     return _engine
+
+
+# Shorter than any idle timeout on the way to TiDB Cloud.
+IDLE_CHECK_SECONDS = 30
+
+
+def _check_idle_connections(engine):
+    """
+    Ping a pooled connection only after it sat idle for a while.
+
+    pool_pre_ping asks before EVERY request, which costs each one a full
+    round trip. A connection used seconds ago is still open. Wall-clock
+    time, so a paused serverless instance counts as idle when it resumes.
+    """
+    @event.listens_for(engine, "checkin")
+    def _remember(dbapi_connection, record):
+        record.info["last_used"] = time.time()
+
+    @event.listens_for(engine, "checkout")
+    def _ping_if_idle(dbapi_connection, record, proxy):
+        last_used = record.info.get("last_used")
+        if last_used is None or time.time() - last_used < IDLE_CHECK_SECONDS:
+            return
+        try:
+            alive = engine.dialect.do_ping(dbapi_connection)
+        except Exception:  # noqa: BLE001 - any failure means "reconnect"
+            alive = False
+        if not alive:
+            # The pool drops its stale connections and retries with a new one.
+            raise exc.InvalidatePoolError()
 
 
 def get_session_factory():
@@ -132,10 +169,66 @@ def init_db():
     """Create any missing tables and run lightweight column migrations."""
     engine = get_engine()
     import models_staff  # noqa: F401  — registers its tables on Base
+    if _schema_is_current(engine):
+        return
     models.Base.metadata.create_all(bind=engine)
     _ensure_columns(engine)
     _ensure_indexes(engine)
     print("Database tables created successfully!")
+
+
+def _schema_is_current(engine) -> bool:
+    """
+    True when every model table, column and index already exists.
+
+    The checks in init_db ask about one table at a time: over 80 round
+    trips, all before the first request is answered. A serverless host
+    repeats that on every cold start, so read the schema in ONE query and
+    go table by table only when something is really missing.
+    """
+    if engine.dialect.name != "mysql":
+        return False  # SQLite is a local file: the full check is instant
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(text(
+                "SELECT table_name, '' AS index_name, column_name, 0 AS pos"
+                " FROM information_schema.columns"
+                " WHERE table_schema = DATABASE()"
+                " UNION ALL"
+                " SELECT table_name, index_name, column_name, seq_in_index"
+                " FROM information_schema.statistics"
+                " WHERE table_schema = DATABASE()"
+            )).all()
+    except Exception as exc_:  # noqa: BLE001 - fall back to the full check
+        print(f"[startup] quick schema check failed: {exc_}")
+        return False
+    return not _missing_from_schema(rows)
+
+
+def _missing_from_schema(rows) -> list:
+    """Names the models need but `rows` (table, index, column, pos) lack."""
+    columns, indexes = set(), {}
+    for table, index, column, pos in rows:
+        if not index:
+            columns.add((table.lower(), column.lower()))
+        elif column:  # NULL for expression indexes
+            indexes.setdefault((table.lower(), index.lower()), []).append(
+                (int(pos), column.lower()))
+    # As in _ensure_indexes: the same index may exist under another name.
+    indexed = {(table, tuple(column for _, column in sorted(parts)))
+               for (table, _), parts in indexes.items()}
+
+    missing = []
+    for table in models.Base.metadata.sorted_tables:
+        name = table.name.lower()
+        missing += [f"{name}.{c.name}" for c in table.columns
+                    if (name, c.name.lower()) not in columns]
+        missing += [
+            ix.name for ix in table.indexes
+            if ix.name and (name, ix.name.lower()) not in indexes
+            and (name, tuple(c.name.lower() for c in ix.columns)) not in indexed
+        ]
+    return missing
 
 
 def _ensure_columns(engine):

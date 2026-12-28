@@ -83,7 +83,10 @@ class CachedStaticFiles(StaticFiles):
     async def get_response(self, path, scope):
         response = await super().get_response(path, scope)
         if response.status_code in (200, 304):
-            response.headers.setdefault("Cache-Control", "public, max-age=604800")
+            # s-maxage lets the host's CDN keep a copy too, so pictures do
+            # not go through a Python function for every new visitor.
+            response.headers.setdefault(
+                "Cache-Control", "public, max-age=604800, s-maxage=604800")
         return response
 
 

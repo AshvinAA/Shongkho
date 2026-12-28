@@ -7,9 +7,13 @@
     <!-- Inter (UI) + Noto Sans Bengali (Protik, docs/PROTIK_BANGLA_PLAN.md §5): -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <!-- Loaded as "print" first: a normal stylesheet from another host holds
+         back the app's own script until that host has answered. -->
     <link
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+Bengali:wght@400;600;700&display=swap"
       rel="stylesheet"
+      media="print"
+      onload="this.media = 'all'"
     />
     <title>Shongkho POS</title>
   </head>
